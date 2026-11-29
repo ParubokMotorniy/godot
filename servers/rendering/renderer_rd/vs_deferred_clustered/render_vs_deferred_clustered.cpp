@@ -507,12 +507,16 @@ void RenderVsDeferredClustered::_deferred_compute_list(RenderBufferDataVsDeferre
 	//global scope bindings
 	rd->compute_list_bind_uniform_set(compute_list, deferred_render_base_uniform_set, SCENE_UNIFORM_SET);
 	rd->compute_list_bind_uniform_set(compute_list, p_render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
-	rd->compute_list_bind_uniform_set(compute_list, deferred_shader->default_vec4_xform_uniform_set, TRANSFORMS_UNIFORM_SET);
+	rd->compute_list_bind_uniform_set(compute_list, scene_shader.deferred_scene_shader.default_vec4_xform_uniform_set, TRANSFORMS_UNIFORM_SET);
 
 	for (uint32_t slot = 0; slot < sort.slot_count; slot++) {
 		const DeferredMaterialSlot &material_slot = deferred_frame.material_slots[slot];
 
-		rd->compute_list_bind_compute_pipeline(compute_list, material_slot.material->shader_data->deferred_compute_pipeline.get_rid());
+		const RID pipeline = material_slot.material->shader_data->deferred_compute_pipeline.get_rid();
+		if (pipeline.is_null()) {
+			continue;
+		}
+		rd->compute_list_bind_compute_pipeline(compute_list, pipeline);
 
 		if (const auto candidate_material_uniform_set = material_slot.material->deferred_uniform_set; candidate_material_uniform_set.is_valid() && rd->uniform_set_is_valid(candidate_material_uniform_set)) { // Material may not have a uniform set.
 			rd->compute_list_bind_uniform_set(compute_list, candidate_material_uniform_set, MATERIAL_UNIFORM_SET);
@@ -1071,8 +1075,8 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 	if (rb->get_view_count() != 1) {
 		WARN_PRINT_ONCE("The visibility buffer sort pass does not support multiview yet.");
 		deferred_supported = false;
-	} else if (deferred_shader == nullptr) {
-		WARN_PRINT_ONCE("The deferred shading pass requires buffer device address support, it is skipped.");
+	} else if (!scene_shader.deferred_shading_available) {
+		WARN_PRINT_ONCE("The deferred shading pass is unavailable (no buffer device address support, or its shader failed to compile), it is skipped.");
 		deferred_supported = false;
 	}
 
@@ -1470,11 +1474,11 @@ void RenderVsDeferredClustered::_update_render_base_uniform_set() {
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, dfg_lut.texture));
 
 	render_base_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, scene_shader.default_shader_rd, SCENE_UNIFORM_SET);
-	if (deferred_shader) {
+	if (scene_shader.deferred_shading_available) {
 		if (deferred_render_base_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(deferred_render_base_uniform_set)) {
 			RD::get_singleton()->free_rid(deferred_render_base_uniform_set);
 		}
-		deferred_render_base_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, deferred_shader->get_shader_rd(), SCENE_UNIFORM_SET);
+		deferred_render_base_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, scene_shader.deferred_scene_shader.get_shader_rd(), SCENE_UNIFORM_SET);
 	}
 }
 
@@ -1565,7 +1569,7 @@ RID RenderVsDeferredClustered::_setup_deferred_shading_uniform_set(const RenderB
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, p_rb_data->deferred_records.geometry_records));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 28, p_rb_data->get_color_texture()));
 
-	return UniformSetCacheRD::get_singleton()->get_cache_vec(deferred_shader->get_shader_rd(), RENDER_PASS_UNIFORM_SET, uniforms);
+	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.deferred_scene_shader.get_shader_rd(), RENDER_PASS_UNIFORM_SET, uniforms);
 }
 
 RID RenderVsDeferredClustered::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas) {
@@ -1931,16 +1935,7 @@ RenderVsDeferredClustered::RenderVsDeferredClustered() {
 		defines += "\n#define USE_DOUBLE_PRECISION \n";
 #endif
 
-		// The deferred shading pass reads mesh geometry through buffer device addresses.
-		if (RD::get_singleton()->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS)) {
-			deferred_shader = memnew(DeferredShader(defines));
-		}
-
-		scene_shader.set_deferred_scene_shader(deferred_shader);
-
 		scene_shader.init(defines);
-
-		deferred_shader->duplicate_forward_uniforms(scene_shader.default_vec4_xform_buffer);
 	}
 
 	_create_lut(best_fit_normal, RD::DATA_FORMAT_R8_UNORM, 1024);
@@ -1959,11 +1954,6 @@ RenderVsDeferredClustered::~RenderVsDeferredClustered() {
 	if (visbility_preprocessor != nullptr) {
 		memdelete(visbility_preprocessor);
 		visbility_preprocessor = nullptr;
-	}
-
-	if (deferred_shader != nullptr) {
-		memdelete(deferred_shader);
-		deferred_shader = nullptr;
 	}
 
 	RSG::light_storage->directional_shadow_atlas_set_size(0);

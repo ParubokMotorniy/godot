@@ -5,7 +5,7 @@
 
 using namespace RendererSceneRenderImplementation;
 
-DeferredShader::DeferredShader(const String &p_defines) {
+bool DeferredShader::init(const String &p_defines) {
 	Vector<String> modes;
 	modes.push_back("");
 
@@ -16,7 +16,8 @@ DeferredShader::DeferredShader(const String &p_defines) {
 
 	shader_version = shader.version_create();
 	shader_rd = shader.version_get_shader(shader_version, 0);
-	ERR_FAIL_COND(shader_rd.is_null());
+	ERR_FAIL_COND_V(shader_rd.is_null(), false);
+	return true;
 }
 
 DeferredShader::~DeferredShader() {

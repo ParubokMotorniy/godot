@@ -11,9 +11,9 @@ namespace RendererSceneRenderImplementation {
 
 class DeferredShader {
 public:
-	DeferredShader(const String &p_defines);
 	~DeferredShader();
 
+	bool init(const String &p_defines);
 	void duplicate_forward_uniforms(RID p_default_vec4_xform_buffer);
 
 	RID get_shader_rd() const { return shader_rd; }

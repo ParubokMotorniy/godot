@@ -584,7 +584,6 @@ private:
 	void _setup_lights(RenderDataRD *p_render_data);
 
 	RendererRD::VisibilityPreprocessor *visbility_preprocessor = nullptr;
-	DeferredShader *deferred_shader = nullptr;
 
 protected:
 	/* setup */

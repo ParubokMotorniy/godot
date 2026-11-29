@@ -34,11 +34,10 @@
 #include "servers/rendering/renderer_rd/pipeline_hash_map_rd.h"
 #include "servers/rendering/renderer_rd/shaders/vs_deferred_clustered/scene_vs_deferred_clustered.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/vs_deferred_clustered/deferred_shader.h"
 #include "servers/rendering/rendering_server_types.h"
 
 namespace RendererSceneRenderImplementation {
-
-class DeferredShader;
 
 class SceneShaderVsDeferredClustered {
 private:
@@ -203,10 +202,6 @@ public:
 		return static_cast<SceneShaderVsDeferredClustered *>(singleton)->_create_shader_func();
 	}
 
-	void set_deferred_scene_shader(DeferredShader *deferred_shader) {
-		deferred_scene_shader = deferred_shader;
-	}
-
 	struct MaterialData : public RendererRD::MaterialStorage::MaterialData {
 		ShaderData *shader_data = nullptr;
 		RID uniform_set;
@@ -226,7 +221,8 @@ public:
 	SceneVsDeferredClusteredShaderRD shader;
 	ShaderCompiler compiler;
 
-	DeferredShader *deferred_scene_shader{ nullptr };
+	DeferredShader deferred_scene_shader;
+	bool deferred_shading_available = false;
 
 	RID default_shader;
 	RID default_material;

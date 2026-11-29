@@ -416,7 +416,7 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 			geometry.position_stride = (!instanced && compressed) ? 8 : 12;
 			geometry.normal_stride = (!instanced && compressed) ? 4 : ((buffers.format & RSE::ARRAY_FORMAT_TANGENT) ? 8 : 4);
 
-			// Attribute stream layout (see MeshStorage::_mesh_surface_generate_version_for_input_mask).
+			// Attribute stream layout
 			geometry.attrib_stride = 0;
 			if (buffers.format & RSE::ARRAY_FORMAT_COLOR) {
 				geometry.attrib_stride += 4;
@@ -514,10 +514,7 @@ void RenderVsDeferredClustered::_deferred_compute_list(RenderBufferDataVsDeferre
 
 	for (uint32_t slot = 0; slot < sort.slot_count; slot++) {
 		const DeferredMaterialSlot &material_slot = deferred_frame.material_slots[slot];
-		// TODO: bind the compute twin of material_slot.material's uniform set (material_slot.uniform_set is the raster
-		// one, laid out for material_slot.shader) at MATERIAL_UNIFORM_SET once deferred_shading_pass.glsl evaluates materials.
-		(void)material_slot;
-
+		rd->compute_list_bind_uniform_set(compute_list, material_slot.material->deferred_uniform_set, MATERIAL_UNIFORM_SET);
 		push_constant.slot = slot;
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
 		rd->compute_list_dispatch_indirect(compute_list, sort.dispatch_args_buffer, slot * RendererRD::VisibilityPreprocessor::DISPATCH_ARGS_STRIDE);
@@ -1646,6 +1643,7 @@ void RenderVsDeferredClustered::_geometry_instance_add_surface_with_material(Geo
 	sdcache->shader = p_material->shader_data;
 	sdcache->material = p_material;
 	sdcache->material_uniform_set = p_material->uniform_set;
+	sdcache->material_deferred_uniform_set = p_material->deferred_uniform_set;
 	sdcache->surface = mesh_storage->mesh_get_surface(p_mesh, p_surface);
 	sdcache->primitive = mesh_storage->mesh_surface_get_primitive(sdcache->surface);
 	sdcache->surface_index = p_surface;
@@ -1935,6 +1933,8 @@ RenderVsDeferredClustered::RenderVsDeferredClustered() {
 		if (RD::get_singleton()->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS)) {
 			deferred_shader = memnew(DeferredShader(defines, scene_shader.default_vec4_xform_buffer));
 		}
+		
+		scene_shader.set_deferred_scene_shader(deferred_shader);
 	}
 
 	_create_lut(best_fit_normal, RD::DATA_FORMAT_R8_UNORM, 1024);
@@ -1942,6 +1942,7 @@ RenderVsDeferredClustered::RenderVsDeferredClustered() {
 
 	ss_effects = memnew(RendererRD::SSEffects);
 	visbility_preprocessor = memnew(RendererRD::VisibilityPreprocessor);
+
 }
 
 RenderVsDeferredClustered::~RenderVsDeferredClustered() {

@@ -37,6 +37,8 @@
 
 namespace RendererSceneRenderImplementation {
 
+class DeferredShader;
+
 class SceneShaderVsDeferredClustered {
 private:
 	static SceneShaderVsDeferredClustered *singleton;
@@ -198,9 +200,14 @@ public:
 		return static_cast<SceneShaderVsDeferredClustered *>(singleton)->_create_shader_func();
 	}
 
+	void set_deferred_scene_shader(DeferredShader *deferred_shader) {
+		deferred_scene_shader = deferred_shader;
+	}
+
 	struct MaterialData : public RendererRD::MaterialStorage::MaterialData {
 		ShaderData *shader_data = nullptr;
 		RID uniform_set;
+		RID deferred_uniform_set; //duplicate of `uniform_set` to be bound to the deferred compute shader
 		uint8_t priority;
 		virtual void set_render_priority(int p_priority);
 		virtual void set_next_pass(RID p_pass) {} // Dummy: required by MaterialStorage::MaterialData, next_pass is not supported.
@@ -215,6 +222,8 @@ public:
 
 	SceneVsDeferredClusteredShaderRD shader;
 	ShaderCompiler compiler;
+
+	DeferredShader *deferred_scene_shader{ nullptr };
 
 	RID default_shader;
 	RID default_material;

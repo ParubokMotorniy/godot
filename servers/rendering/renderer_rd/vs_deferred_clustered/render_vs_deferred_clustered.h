@@ -453,6 +453,7 @@ private:
 
 		void *surface = nullptr;
 		RID material_uniform_set;
+		RID material_deferred_uniform_set;
 		SceneShaderVsDeferredClustered::ShaderData *shader = nullptr;
 		SceneShaderVsDeferredClustered::MaterialData *material = nullptr;
 

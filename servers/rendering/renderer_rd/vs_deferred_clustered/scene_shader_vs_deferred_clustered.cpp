@@ -33,6 +33,7 @@
 #include "core/config/project_settings.h"
 #include "core/math/math_defs.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/vs_deferred_clustered/deferred_shader.h"
 #include "servers/rendering/renderer_rd/vs_deferred_clustered/render_vs_deferred_clustered.h"
 
 using namespace RendererSceneRenderImplementation;
@@ -330,10 +331,15 @@ void SceneShaderVsDeferredClustered::MaterialData::set_render_priority(int p_pri
 
 bool SceneShaderVsDeferredClustered::MaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
 	if (shader_data->version.is_valid()) {
-		RID shader_rid = SceneShaderVsDeferredClustered::singleton->shader.version_get_shader(shader_data->version, 0);
+		RID forward_shader_rid = SceneShaderVsDeferredClustered::singleton->shader.version_get_shader(shader_data->version, 0);
+
+		RID deferred_shader_rid = SceneShaderVsDeferredClustered::singleton->deferred_scene_shader->get_shader_rd();
 
 		MutexLock lock(SceneShaderVsDeferredClustered::singleton_mutex);
-		return update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, uniform_set, shader_rid, RenderVsDeferredClustered::MATERIAL_UNIFORM_SET, true, true);
+		const bool forward_set_update = update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, uniform_set, forward_shader_rid, RenderVsDeferredClustered::MATERIAL_UNIFORM_SET, true, true);
+		const bool deferred_set_update = update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, deferred_uniform_set, deferred_shader_rid, RenderVsDeferredClustered::MATERIAL_UNIFORM_SET, true, true);
+
+		return forward_set_update && deferred_set_update;
 	} else {
 		return false;
 	}
@@ -341,6 +347,7 @@ bool SceneShaderVsDeferredClustered::MaterialData::update_parameters(const HashM
 
 SceneShaderVsDeferredClustered::MaterialData::~MaterialData() {
 	free_parameters_uniform_set(uniform_set);
+	free_parameters_uniform_set(deferred_uniform_set);
 }
 
 RendererRD::MaterialStorage::MaterialData *SceneShaderVsDeferredClustered::_create_material_func(ShaderData *p_shader) {

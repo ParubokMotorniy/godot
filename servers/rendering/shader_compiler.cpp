@@ -30,7 +30,7 @@
 
 #include "shader_compiler.h"
 
-#include "core/string/print_string.h"
+#include "core/typedefs.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/shader_types.h"
@@ -1535,8 +1535,6 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 		} break;
 	}
 
-	// print_line(code);
-
 	return code;
 }
 
@@ -1657,9 +1655,7 @@ Error ShaderCompiler::compile(RSE::ShaderMode p_mode, const String &p_code, Iden
 	shader = parser.get_shader();
 	function = nullptr;
 	// Return value only relevant within nested calls.
-	const auto shaderStr =  _dump_node_code(shader, 1, r_gen_code, *p_actions, actions, false);
-
-	// print_line("--" + shaderStr + "--");
+	_ALLOW_DISCARD_ _dump_node_code(shader, 1, r_gen_code, *p_actions, actions, false);
 
 	return OK;
 }

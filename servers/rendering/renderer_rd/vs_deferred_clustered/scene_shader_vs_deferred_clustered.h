@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
 #include "servers/rendering/renderer_rd/pipeline_hash_map_rd.h"
 #include "servers/rendering/renderer_rd/shaders/vs_deferred_clustered/scene_vs_deferred_clustered.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -123,8 +124,10 @@ public:
 
 		void _create_pipeline(PipelineKey p_pipeline_key);
 		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
+		PipelineDeferredRD deferred_compute_pipeline;
 
 		RID version;
+		RID deferred_version;
 
 		std::atomic<uint64_t> vertex_input_masks[PIPELINE_VERSION_MAX] = {};
 

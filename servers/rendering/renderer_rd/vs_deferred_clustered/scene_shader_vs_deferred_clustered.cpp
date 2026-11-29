@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/vs_deferred_clustered/deferred_shader.h"
 #include "servers/rendering/renderer_rd/vs_deferred_clustered/render_vs_deferred_clustered.h"
+#include "servers/rendering/shader_compiler.h"
 
 using namespace RendererSceneRenderImplementation;
 
@@ -130,6 +131,10 @@ void SceneShaderVsDeferredClustered::ShaderData::set_code(const String &p_code) 
 			SceneShaderVsDeferredClustered::singleton->shader.version_free(version);
 			version = RID();
 		}
+		if (deferred_version.is_valid()) {
+			SceneShaderVsDeferredClustered::singleton->deferred_scene_shader->get_shader()->version_free(deferred_version);
+			deferred_version = RID();
+		}
 		ERR_FAIL_MSG("Shader compilation failed.");
 	}
 
@@ -163,6 +168,15 @@ void SceneShaderVsDeferredClustered::ShaderData::set_code(const String &p_code) 
 	}
 
 	uses_blend_alpha = blend_mode_uses_blend_alpha(BlendMode(blend_mode));
+
+	{
+		if (deferred_version.is_null()) {
+			deferred_version = SceneShaderVsDeferredClustered::singleton->deferred_scene_shader->get_shader()->version_create(false);
+		}
+
+		// SceneShaderVsDeferredClustered::singleton->deferred_scene_shader->get_shader()->version_set_code(deferred_version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
+		SceneShaderVsDeferredClustered::singleton->deferred_scene_shader->get_shader()->version_set_compute_code(deferred_version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_COMPUTE], gen_code.defines);
+	}
 }
 
 bool SceneShaderVsDeferredClustered::ShaderData::is_animated() const {
@@ -262,6 +276,11 @@ void SceneShaderVsDeferredClustered::ShaderData::_create_pipeline(PipelineKey p_
 	ERR_FAIL_COND(pipeline.is_null());
 
 	pipeline_hash_map.add_compiled_pipeline(p_pipeline_key.hash(), pipeline);
+
+	if (deferred_compute_pipeline.get_rid().is_valid()) {
+		return;
+	}
+	deferred_compute_pipeline.create_compute_pipeline(SceneShaderVsDeferredClustered::singleton->deferred_scene_shader->get_shader()->version_get_shader(deferred_version, 0));
 }
 
 RD::PolygonCullMode SceneShaderVsDeferredClustered::ShaderData::get_cull_mode_from_cull_variant(CullVariant p_cull_variant) {
@@ -318,6 +337,15 @@ SceneShaderVsDeferredClustered::ShaderData::~ShaderData() {
 		ERR_FAIL_NULL(SceneShaderVsDeferredClustered::singleton);
 		SceneShaderVsDeferredClustered::singleton->shader.version_free(version);
 	}
+
+	if (deferred_compute_pipeline.get_rid().is_valid()) {
+		deferred_compute_pipeline.free();
+	}
+
+	if (deferred_version.is_valid()) {
+		ERR_FAIL_NULL(SceneShaderVsDeferredClustered::singleton);
+		SceneShaderVsDeferredClustered::singleton->deferred_scene_shader->get_shader()->version_free(deferred_version);
+	}
 }
 
 RendererRD::MaterialStorage::ShaderData *SceneShaderVsDeferredClustered::_create_shader_func() {
@@ -333,7 +361,7 @@ bool SceneShaderVsDeferredClustered::MaterialData::update_parameters(const HashM
 	if (shader_data->version.is_valid()) {
 		RID forward_shader_rid = SceneShaderVsDeferredClustered::singleton->shader.version_get_shader(shader_data->version, 0);
 
-		RID deferred_shader_rid = SceneShaderVsDeferredClustered::singleton->deferred_scene_shader->get_shader_rd();
+		RID deferred_shader_rid = SceneShaderVsDeferredClustered::singleton->deferred_scene_shader->get_shader()->version_get_shader(shader_data->deferred_version, 0);
 
 		MutexLock lock(SceneShaderVsDeferredClustered::singleton_mutex);
 		const bool forward_set_update = update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, uniform_set, forward_shader_rid, RenderVsDeferredClustered::MATERIAL_UNIFORM_SET, true, true);

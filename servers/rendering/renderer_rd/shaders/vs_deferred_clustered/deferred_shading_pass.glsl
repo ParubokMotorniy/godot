@@ -60,15 +60,15 @@ geometry_records;
 
 layout(rgba16f, set = 1, binding = 28) uniform restrict writeonly image2D color_output;
 
+#ifdef MATERIAL_UNIFORMS_USED
+/* clang-format off */
+layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms {
+#MATERIAL_UNIFORMS
+} material;
+/* clang-format on */
+#endif
 
-/* set 3 - user material (standard PBR for now) */
-
-layout(set = 3, binding = 1) uniform highp texture2D m_texture_albedo;
-
-layout(set = 3, binding = 2) uniform highp texture2D m_texture_metallic;
-
-layout(set = 3, binding = 3) uniform highp texture2D m_texture_roughness;
-
+#GLOBALS
 
 // Mesh buffers are read as 32-bit words; 16-bit indices and UNORM16 data are unpacked by hand.
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {

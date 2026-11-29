@@ -5,7 +5,7 @@
 
 using namespace RendererSceneRenderImplementation;
 
-DeferredShader::DeferredShader(const String &p_defines, RID p_default_vec4_xform_buffer) {
+DeferredShader::DeferredShader(const String &p_defines) {
 	Vector<String> modes;
 	modes.push_back("");
 
@@ -17,18 +17,17 @@ DeferredShader::DeferredShader(const String &p_defines, RID p_default_vec4_xform
 	shader_version = shader.version_create();
 	shader_rd = shader.version_get_shader(shader_version, 0);
 	ERR_FAIL_COND(shader_rd.is_null());
-
-	pipeline.create_compute_pipeline(shader_rd);
-
-	Vector<RD::Uniform> uniforms;
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_default_vec4_xform_buffer));
-	default_vec4_xform_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, shader_rd, RenderVsDeferredClustered::TRANSFORMS_UNIFORM_SET);
 }
 
 DeferredShader::~DeferredShader() {
 	if (default_vec4_xform_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(default_vec4_xform_uniform_set)) {
 		RD::get_singleton()->free_rid(default_vec4_xform_uniform_set);
 	}
-	pipeline.free();
 	shader.version_free(shader_version);
+}
+
+void RendererSceneRenderImplementation::DeferredShader::duplicate_forward_uniforms(RID p_default_vec4_xform_buffer) {
+	Vector<RD::Uniform> uniforms;
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_default_vec4_xform_buffer));
+	default_vec4_xform_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, shader_rd, RenderVsDeferredClustered::TRANSFORMS_UNIFORM_SET);
 }

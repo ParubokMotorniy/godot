@@ -504,9 +504,6 @@ void RenderVsDeferredClustered::_deferred_compute_list(RenderBufferDataVsDeferre
 
 	RD::ComputeListID compute_list = rd->compute_list_begin();
 
-	// The deferred shading pass is one standalone compute pipeline (see DeferredShader), not one per material.
-	rd->compute_list_bind_compute_pipeline(compute_list, deferred_shader->get_pipeline());
-
 	//global scope bindings
 	rd->compute_list_bind_uniform_set(compute_list, deferred_render_base_uniform_set, SCENE_UNIFORM_SET);
 	rd->compute_list_bind_uniform_set(compute_list, p_render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
@@ -514,7 +511,13 @@ void RenderVsDeferredClustered::_deferred_compute_list(RenderBufferDataVsDeferre
 
 	for (uint32_t slot = 0; slot < sort.slot_count; slot++) {
 		const DeferredMaterialSlot &material_slot = deferred_frame.material_slots[slot];
-		rd->compute_list_bind_uniform_set(compute_list, material_slot.material->deferred_uniform_set, MATERIAL_UNIFORM_SET);
+
+		rd->compute_list_bind_compute_pipeline(compute_list, material_slot.material->shader_data->deferred_compute_pipeline.get_rid());
+
+		if (const auto candidate_material_uniform_set = material_slot.material->deferred_uniform_set; candidate_material_uniform_set.is_valid() && rd->uniform_set_is_valid(candidate_material_uniform_set)) { // Material may not have a uniform set.
+			rd->compute_list_bind_uniform_set(compute_list, candidate_material_uniform_set, MATERIAL_UNIFORM_SET);
+		}
+
 		push_constant.slot = slot;
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
 		rd->compute_list_dispatch_indirect(compute_list, sort.dispatch_args_buffer, slot * RendererRD::VisibilityPreprocessor::DISPATCH_ARGS_STRIDE);
@@ -1928,13 +1931,16 @@ RenderVsDeferredClustered::RenderVsDeferredClustered() {
 		defines += "\n#define USE_DOUBLE_PRECISION \n";
 #endif
 
-		scene_shader.init(defines);
 		// The deferred shading pass reads mesh geometry through buffer device addresses.
 		if (RD::get_singleton()->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS)) {
-			deferred_shader = memnew(DeferredShader(defines, scene_shader.default_vec4_xform_buffer));
+			deferred_shader = memnew(DeferredShader(defines));
 		}
-		
+
 		scene_shader.set_deferred_scene_shader(deferred_shader);
+
+		scene_shader.init(defines);
+
+		deferred_shader->duplicate_forward_uniforms(scene_shader.default_vec4_xform_buffer);
 	}
 
 	_create_lut(best_fit_normal, RD::DATA_FORMAT_R8_UNORM, 1024);
@@ -1942,7 +1948,6 @@ RenderVsDeferredClustered::RenderVsDeferredClustered() {
 
 	ss_effects = memnew(RendererRD::SSEffects);
 	visbility_preprocessor = memnew(RendererRD::VisibilityPreprocessor);
-
 }
 
 RenderVsDeferredClustered::~RenderVsDeferredClustered() {

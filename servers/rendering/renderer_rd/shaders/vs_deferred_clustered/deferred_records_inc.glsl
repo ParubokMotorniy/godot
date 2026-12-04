@@ -27,19 +27,25 @@ struct DrawRecord {
 #define GEOM_FLAG_COMPRESSED_UV (1u << 4)
 #define GEOM_FLAG_HAS_NORMAL (1u << 5)
 #define GEOM_FLAG_HAS_UV (1u << 6)
-#define GEOM_FLAG_NOT_TRIANGLES (1u << 7) // Points/lines: primitive ids are not triangles, decode is skipped.
+#define GEOM_FLAG_HAS_UV2 (1u << 7)
+#define GEOM_FLAG_NOT_TRIANGLES (1u << 8) // Points/lines: primitive ids are not triangles, decode is skipped.
+#define GEOM_FLAG_HAS_COLOR (1u << 9)
 
 // One per (mesh surface, LOD, mesh instance) used by the opaque list this frame.
 struct GeometryRecord {
 	uvec2 vertex_addr; // Position (+ normal/tangent) stream; the mesh-instance output buffer for skinned/blend shape instances.
 	uvec2 attrib_addr; // Attribute stream (color, UV, UV2, custom).
 	uvec2 index_addr; // Index buffer of the drawn LOD, 0 if not indexed.
+
 	uint vertex_count;
 	uint index_count; // Of the drawn LOD.
+
 	uint flags; // GEOM_FLAG_*.
+
 	uint position_stride; // Bytes.
 	uint normal_stride; // Bytes, normal stream starts at position_stride * vertex_count.
 	uint attrib_stride; // Bytes.
+
 	uint uv_offset; // Bytes inside attrib_stride.
-	uint pad;
+	uint uv2_offset; // Bytes inside attrib_stride.
 };

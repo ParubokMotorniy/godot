@@ -357,7 +357,9 @@ private:
 		GEOM_FLAG_COMPRESSED_UV = 1 << 4,
 		GEOM_FLAG_HAS_NORMAL = 1 << 5,
 		GEOM_FLAG_HAS_UV = 1 << 6,
-		GEOM_FLAG_NOT_TRIANGLES = 1 << 7,
+		GEOM_FLAG_HAS_UV2 = 1 << 7,
+		GEOM_FLAG_NOT_TRIANGLES = 1 << 8,
+		GEOM_FLAG_HAS_COLOR = 1 << 9,
 	};
 
 	struct DeferredGeometryRecord {
@@ -371,7 +373,7 @@ private:
 		uint32_t normal_stride;
 		uint32_t attrib_stride;
 		uint32_t uv_offset;
-		uint32_t pad;
+		uint32_t uv2_offset;
 	};
 	static_assert(sizeof(DeferredGeometryRecord) == 56);
 

@@ -39,6 +39,7 @@
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/renderer_rd/vs_deferred_clustered/scene_shader_vs_deferred_clustered.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server_enums.h"
 
 using namespace RendererSceneRenderImplementation;
 
@@ -426,6 +427,7 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 				geometry.attrib_stride += compressed ? 4 : 8;
 			}
 			if (buffers.format & RSE::ARRAY_FORMAT_TEX_UV2) {
+				geometry.uv2_offset = geometry.attrib_stride;
 				geometry.attrib_stride += compressed ? 4 : 8;
 			}
 			static const uint32_t custom_shift[RSE::ARRAY_CUSTOM_COUNT] = { RSE::ARRAY_FORMAT_CUSTOM0_SHIFT, RSE::ARRAY_FORMAT_CUSTOM1_SHIFT, RSE::ARRAY_FORMAT_CUSTOM2_SHIFT, RSE::ARRAY_FORMAT_CUSTOM3_SHIFT };
@@ -444,6 +446,8 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 			geometry.flags |= compressed ? GEOM_FLAG_COMPRESSED_UV : 0;
 			geometry.flags |= (buffers.format & RSE::ARRAY_FORMAT_NORMAL) ? GEOM_FLAG_HAS_NORMAL : 0;
 			geometry.flags |= (buffers.format & RSE::ARRAY_FORMAT_TEX_UV) ? GEOM_FLAG_HAS_UV : 0;
+			geometry.flags |= (buffers.format & RSE::ARRAY_FORMAT_TEX_UV2) ? GEOM_FLAG_HAS_UV2 : 0;
+			geometry.flags |= (buffers.format & RSE::ARRAY_FORMAT_COLOR) ? GEOM_FLAG_HAS_COLOR : 0;
 
 			frame.geometry_records.push_back(geometry);
 		}

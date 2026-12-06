@@ -1679,6 +1679,8 @@ public:
 	void compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads);
 	void compute_list_dispatch_indirect(ComputeListID p_list, RID p_buffer, uint32_t p_offset);
 	void compute_list_add_barrier(ComputeListID p_list);
+	// Registers a shader read of p_buffer by the current compute list with the render graph. For buffers that are only read through their device address.
+	void compute_list_add_buffer_read_dependency(ComputeListID p_list, RID p_buffer);
 
 	void compute_list_end();
 

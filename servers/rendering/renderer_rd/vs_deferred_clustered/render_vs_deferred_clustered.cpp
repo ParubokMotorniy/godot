@@ -355,6 +355,7 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 	frame.material_slot_map.clear();
 	frame.geometry_records.clear();
 	frame.geometry_map.clear();
+	frame.bda_read_buffers.clear();
 
 	uint32_t element_count = rl.elements.size();
 	if (element_count > (1u << 16)) {
@@ -407,6 +408,9 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 			const bool instanced = owner->mesh_instance.is_valid();
 			const bool compressed = buffers.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
 			RID vertex_buffer = instanced ? mesh_storage->mesh_instance_surface_get_current_vertex_buffer(owner->mesh_instance, surf->surface_index) : buffers.vertex_buffer;
+			if (instanced && vertex_buffer.is_valid()) {
+				frame.bda_read_buffers.push_back(vertex_buffer);
+			}
 
 			DeferredGeometryRecord geometry = {};
 			set_addr(geometry.vertex_addr, vertex_buffer);
@@ -455,13 +459,14 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 		draw.flags = owner->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D | INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR | INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA | INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT);
 		draw.instance_count = owner->instance_count > 1 ? owner->instance_count : element_info.repeat; // As in _render_list().
 		if (owner->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) {
-			set_addr(draw.instance_addr, mesh_storage->_multimesh_get_buffer_rd_rid(owner->data->base));
+			const RID multimesh_buffer = mesh_storage->_multimesh_get_buffer_rd_rid(owner->data->base);
+			set_addr(draw.instance_addr, multimesh_buffer);
+			if (multimesh_buffer.is_valid()) {
+				frame.bda_read_buffers.push_back(multimesh_buffer);
+			}
 			uint32_t unused_previous_offset = 0;
 			mesh_storage->_multimesh_get_motion_vectors_offsets(owner->data->base, draw.multimesh_offset, unused_previous_offset);
 		}
-		// TODO: skinned / blend shape output buffers and multimesh buffers updated this frame are read through BDA only,
-		// so the render graph does not order the deferred pass after their compute/transfer writes. They need a dummy
-		// (but referenced) storage binding in the deferred pass to register the dependency (see E1e).
 	}
 
 	/* Upload */
@@ -507,6 +512,11 @@ void RenderVsDeferredClustered::_deferred_compute_list(RenderBufferDataVsDeferre
 	push_constant.slot_count = sort.slot_count;
 
 	RD::ComputeListID compute_list = rd->compute_list_begin();
+
+	// Order the pass after the skinning / multimesh writes it reads through BDA.
+	for (const RID &buffer : deferred_frame.bda_read_buffers) {
+		rd->compute_list_add_buffer_read_dependency(compute_list, buffer);
+	}
 
 	//global scope bindings
 	rd->compute_list_bind_uniform_set(compute_list, deferred_render_base_uniform_set, SCENE_UNIFORM_SET);

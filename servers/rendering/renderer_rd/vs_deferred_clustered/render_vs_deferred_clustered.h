@@ -405,6 +405,7 @@ private:
 		LocalVector<DeferredMaterialSlot> material_slots;
 		HashMap<DeferredMaterialKey, uint32_t, DeferredMaterialKey> material_slot_map;
 		HashMap<DeferredGeometryKey, uint32_t, DeferredGeometryKey> geometry_map;
+		LocalVector<RID> bda_read_buffers; // Buffers written on the GPU (skinning, multimesh updates) and read by the deferred pass through BDA (invisible to render graph).
 	} deferred_frame;
 
 	void _fill_deferred_records(RenderBufferDataVsDeferredClustered *p_rb_data);

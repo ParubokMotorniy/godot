@@ -7096,6 +7096,20 @@ void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
 	}
 }
 
+void RenderingDevice::compute_list_add_buffer_read_dependency(ComputeListID p_list, RID p_buffer) {
+	ERR_RENDER_THREAD_GUARD();
+
+	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
+	ERR_FAIL_COND(!compute_list.active);
+
+	Buffer *buffer = _get_buffer_from_owner(p_buffer);
+	ERR_FAIL_NULL_MSG(buffer, "Buffer argument is not a valid buffer of any type.");
+
+	if (buffer->draw_tracker != nullptr) {
+		draw_graph.add_compute_list_usage(buffer->draw_tracker, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
+	}
+}
+
 void RenderingDevice::compute_list_end() {
 	ERR_RENDER_THREAD_GUARD();
 

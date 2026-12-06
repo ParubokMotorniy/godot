@@ -15,6 +15,12 @@
 #include "../half_inc.glsl"
 #include "deferred_records_inc.glsl"
 #include "scene_vs_deferred_clustered_inc.glsl"
+
+// Same as the forward stages, the generated user code references them (OUTPUT_IS_SRGB, IS_MULTIVIEW, CLIP_SPACE_FAR).
+#define SHADER_IS_SRGB false
+#define SHADER_SPACE_FAR 0.0
+#define OUTPUT_IS_MULTIVIEW false
+
 // TODO: scene_vs_deferred_clustered_lights_inc.glsl is fragment-only for now (the shadow filters read
 // gl_FragCoord)
 
@@ -127,6 +133,8 @@ uint ld(uvec2 p_addr, uint p_word) {
 bool fetch_tri(GeometryRecord r, uint p_prim, out uvec3 r_idx) {
 	r_idx = uvec3(0u);
 	if ((r.flags & GEOM_FLAG_NOT_TRIANGLES) != 0u) {
+		// gl_PointSize (lines?) does not exist in compute
+		// TODO: probably, route points through forward+
 		return false;
 	}
 	uvec3 idx;
@@ -341,7 +349,7 @@ vec3 InterpolateWithoutDeriv(BarycentricDeriv deriv, vec3 v0, vec3 v1, vec3 v2)
 
 vec4 InterpolateWithoutDeriv(BarycentricDeriv deriv, vec4 v0, vec4 v1, vec4 v2)
 {
-  mat4x3 mergedV = mat3x3(v0, v1, v2);
+  mat3x4 mergedV = mat3x4(v0, v1, v2);
   vec4 ret = mergedV * deriv.m_lambda;
   return ret;
 }
@@ -380,8 +388,6 @@ void main() {
 
 	// InstanceData slot: implicit instancing gives every member its own slot, a multimesh shares the group's slot
 	// and indexes its own buffer (draw.instance_addr, draw.multimesh_offset) with instance_in_draw.
-
-	// TODO: per-instance data of multimeshes (transform, color, custom), via BDA.
 	bool multimesh = (draw.flags & DRAW_FLAG_MULTIMESH) != 0u;
 	uint instance_slot = multimesh ? group : group + instance_in_draw;
 
@@ -389,25 +395,6 @@ void main() {
 	if (!fetch_tri(geom, primitive, tri)) {
 		return;
 	}
-
-	// Vertex shader inputs for the three corners of the triangle: unpacked, object space, UVs already rescaled.
-	vec3 vertex[3];
-#ifdef NORMAL_USED
-	vec3 normal[3];
-#endif
-#ifdef TANGENT_USED
-	vec3 tangent[3];
-	vec3 binormal[3];
-#endif
-#ifdef COLOR_USED
-	vec4 color_attrib[3];
-#endif
-#ifdef UV_USED
-	vec2 uv_attrib[3];
-#endif
-#ifdef UV2_USED
-	vec2 uv2_attrib[3];
-#endif
 
 	vec3 aabb_position = instances.data[instance_slot].compressed_aabb_position_pad.xyz;
 	vec3 aabb_size = instances.data[instance_slot].compressed_aabb_size_pad.xyz;
@@ -418,86 +405,9 @@ void main() {
 	bool rescale_uv = uv_scale != vec4(0.0);
 #endif
 
-	for (uint i = 0u; i < 3u; i++) {
-		vec3 corner_normal;
-		vec3 corner_tangent;
-		vec3 corner_binormal;
-		decode_vertex(geom, tri[i], aabb_position, aabb_size, vertex[i], corner_normal, corner_tangent, corner_binormal);
-#ifdef NORMAL_USED
-		normal[i] = corner_normal;
-#endif
-#ifdef TANGENT_USED
-		tangent[i] = corner_tangent;
-		binormal[i] = corner_binormal;
-#endif
-#ifdef COLOR_USED
-		color_attrib[i] = fetch_color(geom, tri[i]);
-#endif
-#ifdef UV_USED
-		fetch_uv(geom, tri[i], uv_attrib[i]);
-		if (rescale_uv) {
-			uv_attrib[i] = (uv_attrib[i] - 0.5) * uv_scale.xy;
-		}
-#endif
-#ifdef UV2_USED
-		fetch_uv2(geom, tri[i], uv2_attrib[i]);
-		if (rescale_uv) {
-			uv2_attrib[i] = (uv2_attrib[i] - 0.5) * uv_scale.zw;
-		}
-#endif
-	}
-
-//Intermediate fragment shader inputs, to be interpolated
-vec3 vertex_interp_arr[3];
-vec4 gl_Position_arr[3];
-#ifdef NORMAL_USED
-vec3 normal_interp_arr[3];
-#endif
-#if defined(COLOR_USED)
-vec4 color_interp_arr[3];
-#endif
-#ifdef UV_USED
-vec2 uv_interp_arr[3];
-#endif
-#if defined(UV2_USED)
-vec2 uv2_interp_arr[3];
-#endif
-#ifdef TANGENT_USED
-vec3 tangent_interp_arr[3];
-vec3 binormal_interp_arr[3];
-#endif
-#ifdef MODE_DUAL_PARABOLOID
-float dp_clip_arr[3];
-#endif
-
-for (uint i = 0u; i < 3u; i++) {
-
-vec3 vertex_interp;
-vec4 gl_Position;
-#ifdef NORMAL_USED
-vec3 normal_interp;
-#endif
-#if defined(COLOR_USED)
-vec4 color_interp;
-#endif
-#ifdef UV_USED
-vec2 uv_interp;
-#endif
-#if defined(UV2_USED)
-vec2 uv2_interp;
-#endif
-#ifdef TANGENT_USED
-vec3 tangent_interp;
-vec3 binormal_interp;
-#endif
-#ifdef MODE_DUAL_PARABOLOID
-float dp_clip;
-#endif
-
 	vec4 instance_custom = vec4(0.0);
-
 #if defined(COLOR_USED)
-	color_interp = color_attrib[i];
+	vec4 instance_color = vec4(1.0); // Multimesh color
 #endif
 
 	mat4 inv_view_matrix = transpose(mat4(scene_data_block.data.inv_view_matrix[0],
@@ -512,6 +422,7 @@ float dp_clip;
 
 #ifdef USE_DOUBLE_PRECISION
 	vec3 view_precision = scene_data_block.data.inv_view_precision.xyz;
+	vec3 model_precision = instances.data[instance_slot].model_precision.xyz;
 #endif
 
 	mat3 model_normal_matrix;
@@ -542,7 +453,7 @@ float dp_clip;
 		float col13 = uintBitsToFloat(ld(draw.instance_addr, offset + 7));
 		vec4 col1 = vec4(col10, col11, col12, col13);
 
-		if (sc_multimesh_format_2d()) {
+		if ((draw.flags & DRAW_FLAG_MULTIMESH_FORMAT_2D) != 0u) {
 
 			matrix = mat4(col0, col1, vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0));
 			offset += 2 * 4;
@@ -557,14 +468,14 @@ float dp_clip;
 			offset += 3 * 4;
 		}
 
-		if (sc_multimesh_has_color()) {
+		if ((draw.flags & DRAW_FLAG_MULTIMESH_HAS_COLOR) != 0u) {
 #ifdef COLOR_USED
-			color_interp *= vec4(uintBitsToFloat(ld(draw.instance_addr, offset)), uintBitsToFloat(ld(draw.instance_addr, offset + 1)), uintBitsToFloat(ld(draw.instance_addr, offset + 2)), uintBitsToFloat(ld(draw.instance_addr, offset + 3)));
+			instance_color = vec4(uintBitsToFloat(ld(draw.instance_addr, offset)), uintBitsToFloat(ld(draw.instance_addr, offset + 1)), uintBitsToFloat(ld(draw.instance_addr, offset + 2)), uintBitsToFloat(ld(draw.instance_addr, offset + 3)));
 #endif
 			offset += 1 * 4;
 		}
 
-		if (sc_multimesh_has_custom_data()) {
+		if ((draw.flags & DRAW_FLAG_MULTIMESH_HAS_CUSTOM_DATA) != 0u) {
 			instance_custom = vec4(uintBitsToFloat(ld(draw.instance_addr, offset)), uintBitsToFloat(ld(draw.instance_addr, offset + 1)), uintBitsToFloat(ld(draw.instance_addr, offset + 2)), uintBitsToFloat(ld(draw.instance_addr, offset + 3)));;
 		}
 
@@ -581,22 +492,116 @@ float dp_clip;
 		model_normal_matrix = model_normal_matrix * mat3(matrix);
 	}
 
-	vec3 vertex = vertex[i];
+	mat4 read_view_matrix = transpose(mat4(scene_data_block.data.view_matrix[0],
+			scene_data_block.data.view_matrix[1],
+			scene_data_block.data.view_matrix[2],
+			vec4(0.0, 0.0, 0.0, 1.0)));
+
+#ifdef USE_DOUBLE_PRECISION
+	mat4 draw_modelview = read_view_matrix * model_matrix;
+
+	// We separate the basis from the origin because the basis is fine with single point precision.
+	// Then we combine the translations from the model matrix and the view matrix using emulated doubles.
+	// We add the result to the vertex and ignore the final lost precision.
+	vec3 model_origin = model_matrix[3].xyz;
+	if (multimesh) {
+		draw_modelview = draw_modelview * matrix;
+
+		vec3 instance_origin = mat3(model_matrix) * matrix[3].xyz;
+		model_origin = double_add_vec3(model_origin, model_precision, instance_origin, vec3(0.0), model_precision);
+	}
+
+	// Overwrite the translation part of modelview with improved precision.
+	vec3 temp_precision; // Will be ignored.
+	draw_modelview[3].xyz = double_add_vec3(model_origin, model_precision, inv_view_matrix[3].xyz, view_precision, temp_precision);
+	draw_modelview[3].xyz = mat3(read_view_matrix) * draw_modelview[3].xyz;
+#else
+	mat4 draw_modelview = read_view_matrix * model_matrix;
+#endif
+	mat3 draw_modelview_normal = mat3(read_view_matrix) * model_normal_matrix;
+	vec2 read_viewport_size = scene_data_block.data.viewport_size;
+
+	// vertex_shader() takes it as a parameter in the forward shader, MAIN_CAM_INV_VIEW_MATRIX is renamed to scene_data.*.
+	SceneData scene_data = scene_data_block.data;
+
+//Intermediate fragment shader inputs, to be interpolated
+vec3 vertex_interp_arr[3];
+vec4 clip_position_arr[3];
 #ifdef NORMAL_USED
-	vec3 normal_highp = normal[i];
+vec3 normal_interp_arr[3];
+#endif
+#if defined(COLOR_USED)
+vec4 color_interp_arr[3];
+#endif
+#ifdef UV_USED
+vec2 uv_interp_arr[3];
+#endif
+#if defined(UV2_USED)
+vec2 uv2_interp_arr[3];
+#endif
+#ifdef TANGENT_USED
+vec3 tangent_interp_arr[3];
+vec3 binormal_interp_arr[3];
+#endif
+#ifdef MODE_DUAL_PARABOLOID
+float dp_clip_arr[3];
+#endif
+
+// Per corner decode of the vertex shader inputs, then the per-vertex part of user's vertex_shader().
+for (uint i = 0u; i < 3u; i++) {
+
+vec3 vertex_interp;
+vec4 clip_position;
+#ifdef NORMAL_USED
+vec3 normal_interp;
+#endif
+#if defined(COLOR_USED)
+vec4 color_interp;
+#endif
+#ifdef UV_USED
+vec2 uv_interp;
+#endif
+#if defined(UV2_USED)
+vec2 uv2_interp;
+#endif
+#ifdef TANGENT_USED
+vec3 tangent_interp;
+vec3 binormal_interp;
+#endif
+#ifdef MODE_DUAL_PARABOLOID
+float dp_clip;
+#endif
+
+	vec3 vertex;
+	vec3 corner_normal;
+	vec3 corner_tangent;
+	vec3 corner_binormal;
+	decode_vertex(geom, tri[i], aabb_position, aabb_size, vertex, corner_normal, corner_tangent, corner_binormal);
+#ifdef NORMAL_USED
+	vec3 normal_highp = corner_normal;
 #endif
 
 #ifdef TANGENT_USED
-	vec3 tangent = tangent[i];
-	vec3 binormal = binormal[i];
+	vec3 tangent = corner_tangent;
+	vec3 binormal = corner_binormal;
+#endif
+
+#if defined(COLOR_USED)
+	color_interp = fetch_color(geom, tri[i]) * instance_color;
 #endif
 
 #ifdef UV_USED
-	uv_interp = uv_attrib[i];
+	fetch_uv(geom, tri[i], uv_interp);
+	if (rescale_uv) {
+		uv_interp = (uv_interp - 0.5) * uv_scale.xy;
+	}
 #endif
 
 #if defined(UV2_USED)
-	uv2_interp = uv2_attrib[i];
+	fetch_uv2(geom, tri[i], uv2_interp);
+	if (rescale_uv) {
+		uv2_interp = (uv2_interp - 0.5) * uv_scale.zw;
+	}
 #endif
 
 #ifdef OVERRIDE_POSITION
@@ -611,34 +616,8 @@ float dp_clip;
 
 	float roughness_highp = 1.0;
 
-	mat4 read_view_matrix = transpose(mat4(scene_data_block.data.view_matrix[0],
-			scene_data_block.data.view_matrix[1],
-			scene_data_block.data.view_matrix[2],
-			vec4(0.0, 0.0, 0.0, 1.0)));
-
-#ifdef USE_DOUBLE_PRECISION
-	mat4 modelview = read_view_matrix * model_matrix;
-
-	// We separate the basis from the origin because the basis is fine with single point precision.
-	// Then we combine the translations from the model matrix and the view matrix using emulated doubles.
-	// We add the result to the vertex and ignore the final lost precision.
-	vec3 model_origin = model_matrix[3].xyz;
-	if (multimesh) {
-		modelview = modelview * matrix;
-
-		vec3 instance_origin = mat3(model_matrix) * matrix[3].xyz;
-		model_origin = double_add_vec3(model_origin, model_precision, instance_origin, vec3(0.0), model_precision);
-	}
-
-	// Overwrite the translation part of modelview with improved precision.
-	vec3 temp_precision; // Will be ignored.
-	modelview[3].xyz = double_add_vec3(model_origin, model_precision, inv_view_matrix[3].xyz, view_precision, temp_precision);
-	modelview[3].xyz = mat3(read_view_matrix) * modelview[3].xyz;
-#else
-	mat4 modelview = read_view_matrix * model_matrix;
-#endif
-	mat3 modelview_normal = mat3(read_view_matrix) * model_normal_matrix;
-	vec2 read_viewport_size = scene_data_block.data.viewport_size;
+	mat4 modelview = draw_modelview;
+	mat3 modelview_normal = draw_modelview_normal;
 
 #ifdef POINT_SIZE_USED
 	float point_size = 1.0;
@@ -696,39 +675,33 @@ float dp_clip;
 #endif
 
 #ifdef OVERRIDE_POSITION
-	gl_Position = position;
+	clip_position = position;
 #else
-	gl_Position = projection_matrix * vec4(vertex_interp, 1.0);
+	clip_position = projection_matrix * vec4(vertex_interp, 1.0);
 #endif
 
 #ifdef MODE_RENDER_DEPTH
 	if (bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS)) {
-		if (gl_Position.z >= 0.9999) {
-			gl_Position.z = 0.9999;
+		if (clip_position.z >= 0.9999) {
+			clip_position.z = 0.9999;
 		}
 	}
 #endif
 
 #ifdef Z_CLIP_SCALE_USED
 	if (!bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_IN_SHADOW_PASS)) {
-		gl_Position.z = mix(gl_Position.w, gl_Position.z, z_clip_scale);
+		clip_position.z = mix(clip_position.w, clip_position.z, z_clip_scale);
 	}
 #endif
 
-//TODO: pass this one as well
-#ifdef POINT_SIZE_USED
-	gl_PointSize = point_size;
-#endif
-
-
 	{
 		vertex_interp_arr[i] = vertex_interp;
-		gl_Position_arr[i] = gl_Position;
+		clip_position_arr[i] = clip_position;
 		#ifdef NORMAL_USED
 		normal_interp_arr[i] = normal_interp;
 		#endif
 		#if defined(COLOR_USED)
-		color_interp_arr[i] = color_interp_arr;
+		color_interp_arr[i] = color_interp;
 		#endif
 		#ifdef UV_USED
 		uv_interp_arr[i] = uv_interp;
@@ -746,11 +719,12 @@ float dp_clip;
 	}
 }
 
-	BarycentricDeriv barycentrics = CalcFullBary(gl_Position_arr[0], gl_Position_arr[1], gl_Position_arr[2], pixel * scene_data_block.data.screen_pixel_size, 1.0 / scene_data_block.data.screen_pixel_size);
+	vec2 pixel_ndc = (vec2(pixel) + 0.5) * scene_data_block.data.screen_pixel_size * 2.0 - 1.0;
+	BarycentricDeriv barycentrics = CalcFullBary(clip_position_arr[0], clip_position_arr[1], clip_position_arr[2], pixel_ndc, 1.0 / scene_data_block.data.screen_pixel_size);
 
 	vec3 vertex_interp = InterpolateWithoutDeriv(barycentrics, vertex_interp_arr[0], vertex_interp_arr[1], vertex_interp_arr[2]);
 	#ifdef NORMAL_USED
-	vec3 normal_interp = InterpolateWithoutDeriv(barycentrics, normal_interp[0], normal_interp[1], normal_interp[2]);;
+	vec3 normal_interp = InterpolateWithoutDeriv(barycentrics, normal_interp_arr[0], normal_interp_arr[1], normal_interp_arr[2]);
 	#endif
 	#if defined(COLOR_USED)
 	vec4 color_interp = InterpolateWithoutDeriv(barycentrics, color_interp_arr[0], color_interp_arr[1], color_interp_arr[2]);;
@@ -758,10 +732,12 @@ float dp_clip;
 	#ifdef UV_USED
 	vec3 uv_interp_x = InterpolateWithDeriv(barycentrics, uv_interp_arr[0].x, uv_interp_arr[1].x, uv_interp_arr[2].x);
 	vec3 uv_interp_y = InterpolateWithDeriv(barycentrics, uv_interp_arr[0].y, uv_interp_arr[1].y, uv_interp_arr[2].y);
+	vec2 uv_interp = vec2(uv_interp_x.x, uv_interp_y.x);
 	#endif
 	#if defined(UV2_USED)
-	vec3 uv_interp_x = InterpolateWithDeriv(barycentrics, uv_interp_arr[0].x, uv_interp_arr[1].x, uv_interp_arr[2].x);
-	vec3 uv_interp_y = InterpolateWithDeriv(barycentrics, uv_interp_arr[0].y, uv_interp_arr[1].y, uv_interp_arr[2].y);
+	vec3 uv2_interp_x = InterpolateWithDeriv(barycentrics, uv2_interp_arr[0].x, uv2_interp_arr[1].x, uv2_interp_arr[2].x);
+	vec3 uv2_interp_y = InterpolateWithDeriv(barycentrics, uv2_interp_arr[0].y, uv2_interp_arr[1].y, uv2_interp_arr[2].y);
+	vec2 uv2_interp = vec2(uv2_interp_x.x, uv2_interp_y.x);
 	#endif
 	#ifdef TANGENT_USED
 	vec3 tangent_interp = InterpolateWithoutDeriv(barycentrics, tangent_interp_arr[0], tangent_interp_arr[1], tangent_interp_arr[2]);

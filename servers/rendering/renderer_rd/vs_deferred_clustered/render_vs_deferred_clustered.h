@@ -54,7 +54,7 @@ namespace RendererSceneRenderImplementation {
 /* Minimal clustered renderer used as the base for a visibility buffer renderer.
  *
  * Frame (see _render_scene()):
- *   1. visibility pass (raster, R32G32_UINT visibility buffer: primitive id + 1, draw group << 16 | instance in draw),
+ *   1. visibility pass (raster, R32G32_UINT visibility buffer: (primitive id + 1) << 1 | front facing, draw group << 16 | instance in draw),
  *      followed by the sort pass (compute, VisibilityPreprocessor: pixels binned by material slot),
  *   2. shadow passes (directional atlas, positional atlas, cubemap + DP),
  *   3. SSAO compute pass (RendererRD::SSEffects),

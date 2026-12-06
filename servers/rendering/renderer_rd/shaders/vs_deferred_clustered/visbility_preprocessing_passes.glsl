@@ -13,6 +13,8 @@
 // slot_counts and slot_offsets stay valid afterwards: the deferred shading pass reads them.
 // RECONSTRUCT_LOCAL_SIZE comes from VisibilityPreprocessor::RECONSTRUCT_LOCAL_SIZE.
 
+//TODO: figure out if I need to account for triangle clipping against NDC frustrum
+
 #include "deferred_records_inc.glsl"
 
 layout(push_constant, std430) uniform Params {

@@ -502,6 +502,8 @@ layout(location = 11) in flat uint instance_call_index;
 
 #define inv_projection_matrix scene_data.inv_projection_matrix
 
+#define front_facing gl_FrontFacing
+
 #ifdef MATERIAL_UNIFORMS_USED
 /* clang-format off */
 layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms {
@@ -1320,10 +1322,10 @@ void fragment_shader(in SceneData scene_data) {
 #endif //MODE_RENDER_NORMAL_ROUGHNESS
 
 #ifdef MODE_RENDER_VISIBILITY
-	// .x = primitive id + 1 (0 = empty), .y = draw group (InstanceData slot of the group's first element) << 16 | instance
+	// .x = (primitive id + 1) << 1 | front facing (0 = empty), .y = draw group (InstanceData slot of the group's first element) << 16 | instance
 	// within the draw (gl_InstanceIndex, for every draw). 
 	// Resolve: InstanceData slot = group + instance for implicit instancing, group + multimesh instance `instance` for multimeshes.
-	visibility_buffer.x = uint(gl_PrimitiveID) + 1u;
+	visibility_buffer.x = ((uint(gl_PrimitiveID) + 1u) << 1u) | (gl_FrontFacing ? 1u : 0u);
 	visibility_buffer.y = instances.data[instance_index_interp].surface_submission_idx << 16 | (instance_call_index & 0xFFFFu);
 #endif
 

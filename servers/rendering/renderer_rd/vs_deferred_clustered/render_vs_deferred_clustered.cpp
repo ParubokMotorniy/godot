@@ -350,7 +350,7 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 	const RenderList &rl = render_list[RENDER_LIST_OPAQUE];
 	DeferredFrame &frame = deferred_frame;
 
-	// Rebuilt every frame (no cross-frame caching yet), deduplicated within the frame.
+	// Rebuilt every frame at the moment
 	frame.material_slots.clear();
 	frame.material_slot_map.clear();
 	frame.geometry_records.clear();
@@ -380,7 +380,7 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 		const GeometryInstanceVsDeferredClustered *owner = surf->owner;
 		DeferredDrawRecord &draw = frame.draw_records[i];
 
-		// Material slot: unique (shader, material uniform set), a draw group always shares one material.
+		// Material slot: unique (shader, material uniform set), a draw group always shares one material to minmize the number of dispatches.
 		const DeferredMaterialKey material_key = { surf->shader, surf->material_uniform_set };
 		const uint32_t *slot = frame.material_slot_map.getptr(material_key);
 		if (slot) {

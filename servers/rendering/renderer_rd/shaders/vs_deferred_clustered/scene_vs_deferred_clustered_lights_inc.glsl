@@ -201,13 +201,23 @@ float quick_hash(vec2 pos) {
 	return fract(magic.z * fract(dot(pos, magic.xy)));
 }
 
-half sample_directional_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec4 coord, float taa_frame_count) {
+half sample_directional_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec4 coord, float taa_frame_count
+#ifdef DEFERRED_SHADING_PASS
+, uvec2 frag_coord
+#endif
+) {
 	vec2 pos = coord.xy;
 	float depth = coord.z;
 
 	mat2 disk_rotation;
 	{
-		float r = quick_hash(gl_FragCoord.xy + vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
+		float r = quick_hash(
+				#ifdef DEFERRED_SHADING_PASS
+						frag_coord
+				#else
+						gl_FragCoord.xy
+				#endif		
+			 			+ vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
 		float sr = sin(r);
 		float cr = cos(r);
 		disk_rotation = mat2(vec2(cr, -sr), vec2(sr, cr));
@@ -222,13 +232,23 @@ half sample_directional_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec
 	return half(avg * (1.0 / float(SHADOW_PCF_SAMPLES)));
 }
 
-half sample_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec3 coord, float taa_frame_count) {
+half sample_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec3 coord, float taa_frame_count
+#ifdef DEFERRED_SHADING_PASS
+, uvec2 frag_coord
+#endif
+) {
 	vec2 pos = coord.xy;
 	float depth = coord.z;
 
 	mat2 disk_rotation;
 	{
-		float r = quick_hash(gl_FragCoord.xy + vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
+		float r = quick_hash(
+					#ifdef DEFERRED_SHADING_PASS
+							frag_coord
+					#else
+							gl_FragCoord.xy
+					#endif
+			 				+ vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
 		float sr = sin(r);
 		float cr = cos(r);
 		disk_rotation = mat2(vec2(cr, -sr), vec2(sr, cr));
@@ -243,10 +263,20 @@ half sample_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec3 coord, flo
 	return half(avg * (1.0 / float(SHADOW_PCF_SAMPLES)));
 }
 
-half sample_omni_pcf_shadow(texture2D shadow, float blur_scale, vec2 coord, vec4 uv_rect, vec2 flip_offset, float depth, float taa_frame_count) {
+half sample_omni_pcf_shadow(texture2D shadow, float blur_scale, vec2 coord, vec4 uv_rect, vec2 flip_offset, float depth, float taa_frame_count
+#ifdef DEFERRED_SHADING_PASS
+, uvec2 frag_coord
+#endif
+) {
 	mat2 disk_rotation;
 	{
-		float r = quick_hash(gl_FragCoord.xy + vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
+		float r = quick_hash(
+					#ifdef DEFERRED_SHADING_PASS
+						frag_coord
+					#else
+						gl_FragCoord.xy
+					#endif
+			 			+ vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
 		float sr = sin(r);
 		float cr = cos(r);
 		disk_rotation = mat2(vec2(cr, -sr), vec2(sr, cr));

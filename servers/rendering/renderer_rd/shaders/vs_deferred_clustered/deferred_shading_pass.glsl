@@ -16,9 +16,7 @@
 #include "deferred_records_inc.glsl"
 #include "scene_vs_deferred_clustered_inc.glsl"
 #include "../scene_forward_aa_inc.glsl"
-// TODO: scene_vs_deferred_clustered_lights_inc.glsl is fragment-only for now (the shadow filters read
-// gl_FragCoord)
-// TODO: hand-diff the octmap array + drop roughness limiter fow now
+#include "scene_vs_deferred_clustered_lights_inc.glsl" 
 
 // Same as the forward stages, the generated user code references them (OUTPUT_IS_SRGB, IS_MULTIVIEW, CLIP_SPACE_FAR).
 #define SHADER_IS_SRGB false
@@ -977,20 +975,23 @@ void main() {
 			/////////////////////// LIGHTING //////////////////////////////
 
 		#ifdef NORMAL_USED
-			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER)) {
-				//https://www.jp.square-enix.com/tech/library/pdf/ImprovedGeometricSpecularAA.pdf
-				float roughness2 = roughness * roughness;
-				vec3 dndu = dFdx(normal), dndv = dFdy(normal);
-				float variance = scene_data.roughness_limiter_amount * (dot(dndu, dndu) + dot(dndv, dndv));
-				float kernelRoughness2 = min(2.0 * variance, scene_data.roughness_limiter_limit); //limit effect
-				float filteredRoughness2 = min(1.0, roughness2 + kernelRoughness2);
-				roughness = sqrt(filteredRoughness2);
+			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER)) 
+			{
+				// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
+				return;
+			// 	//https://www.jp.square-enix.com/tech/library/pdf/ImprovedGeometricSpecularAA.pdf
+			// 	float roughness2 = roughness * roughness;
+			// 	vec3 dndu = dFdx(normal), dndv = dFdy(normal);
+			// 	float variance = scene_data.roughness_limiter_amount * (dot(dndu, dndu) + dot(dndv, dndv));
+			// 	float kernelRoughness2 = min(2.0 * variance, scene_data.roughness_limiter_limit); //limit effect
+			// 	float filteredRoughness2 = min(1.0, roughness2 + kernelRoughness2);
+			// 	roughness = sqrt(filteredRoughness2);
 
-				// Reject very small roughness values. Lack of precision can collapse
-				// roughness^4 to 0 in GGX specular equations and cause divisions by zero.
-				if (roughness < 0.00000001) {
-					roughness = 0.0;
-				}
+			// 	// Reject very small roughness values. Lack of precision can collapse
+			// 	// roughness^4 to 0 in GGX specular equations and cause divisions by zero.
+			// 	if (roughness < 0.00000001) {
+			// 		roughness = 0.0;
+			// 	}
 			}
 		#endif
 			//apply energy conservation
@@ -1031,17 +1032,20 @@ void main() {
 				ref_vec = scene_data.radiance_inverse_xform * ref_vec;
 
 		#ifdef USE_RADIANCE_OCTMAP_ARRAY
+				// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
 
-				float roughness_lod, blend;
+				// float roughness_lod, blend;
 
-				blend = modf(sqrt(roughness) * MAX_ROUGHNESS_LOD, roughness_lod);
+				// blend = modf(sqrt(roughness) * MAX_ROUGHNESS_LOD, roughness_lod);
 
-				float ref_lod = vec3_to_oct_lod(dFdx(ref_vec), dFdy(ref_vec), scene_data_block.data.radiance_pixel_size);
+				// float ref_lod = vec3_to_oct_lod(dFdx(ref_vec), dFdy(ref_vec), scene_data_block.data.radiance_pixel_size);
+				// vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+				// vec3 indirect_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod), ref_lod).rgb;
+				// vec3 indirect_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod + 1), ref_lod).rgb;
+				// indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
+				float roughness_lod = sqrt(roughness) * MAX_ROUGHNESS_LOD;
 				vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				vec3 indirect_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod), ref_lod).rgb;
-				vec3 indirect_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod + 1), ref_lod).rgb;
-				indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
-
+				indirect_specular_light = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, roughness_lod).rgb;
 		#else
 				float roughness_lod = sqrt(roughness) * MAX_ROUGHNESS_LOD;
 				vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
@@ -1059,9 +1063,13 @@ void main() {
 				if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP)) {
 					vec3 ambient_dir = scene_data.radiance_inverse_xform * indirect_normal;
 		#ifdef USE_RADIANCE_OCTMAP_ARRAY
-					float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
-					vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-					vec3 cubemap_ambient = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ambient_uv, MAX_ROUGHNESS_LOD), ambient_lod).rgb;
+				// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
+				// float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
+				// vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+				// vec3 cubemap_ambient = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ambient_uv, MAX_ROUGHNESS_LOD), ambient_lod).rgb;
+				float roughness_lod = MAX_ROUGHNESS_LOD;
+				vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+				vec3 cubemap_ambient = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ambient_uv, roughness_lod).rgb;
 		#else
 					float roughness_lod = MAX_ROUGHNESS_LOD;
 					vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
@@ -1083,16 +1091,18 @@ void main() {
 				vec3 cc_radiance_ref_vec = scene_data.radiance_inverse_xform * cc_ref_vec;
 				float roughness_lod = sqrt(mix(0.001, 0.1, clearcoat_roughness)) * MAX_ROUGHNESS_LOD;
 		#ifdef USE_RADIANCE_OCTMAP_ARRAY
+				// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
 
-				float lod, blend;
-				blend = modf(roughness_lod, lod);
+				// float lod, blend;
+				// blend = modf(roughness_lod, lod);
 
-				float ref_lod = vec3_to_oct_lod(dFdx(cc_radiance_ref_vec), dFdy(cc_radiance_ref_vec), scene_data_block.data.radiance_pixel_size);
+				// float ref_lod = vec3_to_oct_lod(dFdx(cc_radiance_ref_vec), dFdy(cc_radiance_ref_vec), scene_data_block.data.radiance_pixel_size);
+				// vec2 ref_uv = vec3_to_oct_with_border(cc_radiance_ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+				// vec3 clearcoat_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod), ref_lod).rgb;
+				// vec3 clearcoat_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod + 1), ref_lod).rgb;
+				// vec3 clearcoat_light = mix(clearcoat_sample_a, clearcoat_sample_b, blend);
 				vec2 ref_uv = vec3_to_oct_with_border(cc_radiance_ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				vec3 clearcoat_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod), ref_lod).rgb;
-				vec3 clearcoat_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod + 1), ref_lod).rgb;
-				vec3 clearcoat_light = mix(clearcoat_sample_a, clearcoat_sample_b, blend);
-
+				vec3 clearcoat_light = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, roughness_lod).rgb;
 		#else
 				vec2 ref_uv = vec3_to_oct_with_border(cc_radiance_ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
 				vec3 clearcoat_light = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, roughness_lod).rgb;
@@ -1280,7 +1290,7 @@ void main() {
 
 							pssm_coord /= pssm_coord.w;
 
-							shadow = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor + (1.0 - blur_factor) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count);
+							shadow = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor + (1.0 - blur_factor) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, pixel);
 
 							if (directional_lights.data[i].blend_splits) {
 								float pssm_blend;
@@ -1314,7 +1324,7 @@ void main() {
 
 								pssm_coord /= pssm_coord.w;
 
-								float shadow2 = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count);
+								float shadow2 = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, pixel);
 								shadow = mix(shadow, shadow2, pssm_blend);
 							}
 						}

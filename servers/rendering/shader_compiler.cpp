@@ -798,6 +798,7 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				if (p_actions.entry_point_stages.has(fnode->name)) {
 					Stage stage = p_actions.entry_point_stages[fnode->name];
 					_dump_function_deps(pnode, fnode->name, function_code, r_gen_code.stage_globals[stage], added_funcs_per_stage[stage]);
+					_dump_function_deps(pnode, fnode->name, function_code, r_gen_code.stage_globals[STAGE_COMPUTE], added_funcs_per_stage[STAGE_COMPUTE]);
 					r_gen_code.code[fnode->name] = function_code[fnode->name];
 				}
 

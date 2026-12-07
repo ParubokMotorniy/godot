@@ -203,7 +203,8 @@ float quick_hash(vec2 pos) {
 
 half sample_directional_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec4 coord, float taa_frame_count
 #ifdef DEFERRED_SHADING_PASS
-, uvec2 frag_coord
+		,
+		vec4 frag_coord
 #endif
 ) {
 	vec2 pos = coord.xy;
@@ -211,13 +212,7 @@ half sample_directional_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec
 
 	mat2 disk_rotation;
 	{
-		float r = quick_hash(
-				#ifdef DEFERRED_SHADING_PASS
-						frag_coord
-				#else
-						gl_FragCoord.xy
-				#endif		
-			 			+ vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
+		float r = quick_hash(frag_coord.xy + vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
 		float sr = sin(r);
 		float cr = cos(r);
 		disk_rotation = mat2(vec2(cr, -sr), vec2(sr, cr));
@@ -234,7 +229,8 @@ half sample_directional_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec
 
 half sample_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec3 coord, float taa_frame_count
 #ifdef DEFERRED_SHADING_PASS
-, uvec2 frag_coord
+		,
+		vec4 frag_coord
 #endif
 ) {
 	vec2 pos = coord.xy;
@@ -242,13 +238,7 @@ half sample_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec3 coord, flo
 
 	mat2 disk_rotation;
 	{
-		float r = quick_hash(
-					#ifdef DEFERRED_SHADING_PASS
-							frag_coord
-					#else
-							gl_FragCoord.xy
-					#endif
-			 				+ vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
+		float r = quick_hash(frag_coord.xy + vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
 		float sr = sin(r);
 		float cr = cos(r);
 		disk_rotation = mat2(vec2(cr, -sr), vec2(sr, cr));
@@ -265,18 +255,13 @@ half sample_pcf_shadow(texture2D shadow, vec2 shadow_pixel_size, vec3 coord, flo
 
 half sample_omni_pcf_shadow(texture2D shadow, float blur_scale, vec2 coord, vec4 uv_rect, vec2 flip_offset, float depth, float taa_frame_count
 #ifdef DEFERRED_SHADING_PASS
-, uvec2 frag_coord
+		,
+		vec4 frag_coord
 #endif
 ) {
 	mat2 disk_rotation;
 	{
-		float r = quick_hash(
-					#ifdef DEFERRED_SHADING_PASS
-						frag_coord
-					#else
-						gl_FragCoord.xy
-					#endif
-			 			+ vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
+		float r = quick_hash(frag_coord.xy + vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
 		float sr = sin(r);
 		float cr = cos(r);
 		disk_rotation = mat2(vec2(cr, -sr), vec2(sr, cr));
@@ -321,6 +306,9 @@ half get_omni_attenuation(float distance, float inv_range, float decay) {
 }
 
 void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec3 f0, half roughness, half metallic, float taa_frame_count, hvec3 albedo, inout half alpha, hvec3 energy_compensation,
+#ifdef DEFERRED_SHADING_PASS
+		vec4 frag_coord,
+#endif
 #ifdef LIGHT_BACKLIGHT_USED
 		hvec3 backlight,
 #endif
@@ -372,7 +360,13 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec
 		float depth = shadow_len - omni_lights.data[idx].shadow_bias;
 		depth *= omni_lights.data[idx].inv_radius;
 		depth = 1.0 - depth;
-		shadow = mix(half(1.0), sample_omni_pcf_shadow(shadow_atlas, omni_lights.data[idx].soft_shadow_scale / shadow_sample.z, pos, uv_rect, flip_offset, depth, taa_frame_count), half(omni_lights.data[idx].shadow_opacity));
+		shadow = mix(half(1.0), sample_omni_pcf_shadow(shadow_atlas, omni_lights.data[idx].soft_shadow_scale / shadow_sample.z, pos, uv_rect, flip_offset, depth, taa_frame_count
+#ifdef DEFERRED_SHADING_PASS
+						,
+						frag_coord
+#endif
+						),
+				half(omni_lights.data[idx].shadow_opacity));
 	}
 #endif
 
@@ -397,6 +391,9 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec
 }
 
 void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec3 f0, half roughness, half metallic, float taa_frame_count, hvec3 albedo, inout half alpha, hvec3 energy_compensation,
+#ifdef DEFERRED_SHADING_PASS
+		vec4 frag_coord,
+#endif
 #ifdef LIGHT_BACKLIGHT_USED
 		hvec3 backlight,
 #endif
@@ -439,7 +436,13 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec
 		splane /= splane.w;
 
 		vec3 shadow_uv = vec3(splane.xy * spot_lights.data[idx].atlas_rect.zw + spot_lights.data[idx].atlas_rect.xy, splane.z);
-		shadow = mix(half(1.0), sample_pcf_shadow(shadow_atlas, spot_lights.data[idx].soft_shadow_scale * scene_data_block.data.shadow_atlas_pixel_size, shadow_uv, taa_frame_count), half(spot_lights.data[idx].shadow_opacity));
+		shadow = mix(half(1.0), sample_pcf_shadow(shadow_atlas, spot_lights.data[idx].soft_shadow_scale * scene_data_block.data.shadow_atlas_pixel_size, shadow_uv, taa_frame_count
+#ifdef DEFERRED_SHADING_PASS
+						,
+						frag_coord
+#endif
+						),
+				half(spot_lights.data[idx].shadow_opacity));
 	}
 #endif // SHADOWS_DISABLED
 

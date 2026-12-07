@@ -176,9 +176,8 @@ void SceneShaderVsDeferredClustered::ShaderData::set_code(const String &p_code) 
 			deferred_version = SceneShaderVsDeferredClustered::singleton->deferred_scene_shader.get_shader()->version_create(false);
 		}
 
-		deferred_compute_pipeline.free(); // Before the shader it depends on is replaced.
+		deferred_compute_pipeline.free();
 
-		// SceneShaderVsDeferredClustered::singleton->deferred_scene_shader.get_shader()->version_set_code(deferred_version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
 		SceneShaderVsDeferredClustered::singleton->deferred_scene_shader.get_shader()->version_set_compute_code(deferred_version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_COMPUTE], gen_code.defines);
 
 		const RID deferred_shader_rid = SceneShaderVsDeferredClustered::singleton->deferred_scene_shader.get_shader()->version_get_shader(deferred_version, 0);
@@ -476,7 +475,7 @@ void SceneShaderVsDeferredClustered::init(const String p_defines) {
 		actions.renames["VIEWPORT_SIZE"] = "read_viewport_size";
 		actions.renames["IN_SHADOW_PASS"] = "bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_IN_SHADOW_PASS)";
 
-		actions.renames["FRAGCOORD"] = "gl_FragCoord";
+		actions.renames["FRAGCOORD"] = "frag_coord";
 		actions.renames["FRONT_FACING"] = "front_facing";
 		actions.renames["NORMAL_MAP"] = "normal_map";
 		actions.renames["NORMAL_MAP_DEPTH"] = "normal_map_depth";

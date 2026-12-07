@@ -59,8 +59,8 @@ namespace RendererSceneRenderImplementation {
  *   2. shadow passes (directional atlas, positional atlas, cubemap + DP),
  *   3. SSAO compute pass (RendererRD::SSEffects),
  *   4. light/cluster setup,
- *   5. opaque color pass (clustered forward shading, still produces the image),
- *      deferred shading pass (compute, one indirect dispatch per material slot, template: decodes geometry only),
+ *   5. deferred shading pass (compute, one indirect dispatch per material slot, writes the opaque pixels of the
+ *      color buffer; the clustered forward opaque color pass is disabled),
  *   6. sky,
  *   7. transparent color pass (back-to-front, blended),
  *   8. tonemap/post-process into the render target (shared code).

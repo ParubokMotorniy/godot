@@ -5,7 +5,7 @@
 #VERSION_DEFINES
 
 // Deferred shading pass: dispatched once per material slot (indirect, args from the sort pass), one thread per
-// pixel of the slot's range in the pixel list. 
+// pixel of the slot's range in the pixel list.
 
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
@@ -15,13 +15,22 @@
 #include "../half_inc.glsl"
 #include "deferred_records_inc.glsl"
 #include "scene_vs_deferred_clustered_inc.glsl"
-#include "../scene_forward_aa_inc.glsl"
-#include "scene_vs_deferred_clustered_lights_inc.glsl" 
+
+#if !defined(SPECULAR_DISABLED) && !defined(SPECULAR_SCHLICK_GGX) && !defined(SPECULAR_TOON)
+#define SPECULAR_SCHLICK_GGX
+#endif
+
+#include "scene_vs_deferred_clustered_lights_inc.glsl"
 
 // Same as the forward stages, the generated user code references them (OUTPUT_IS_SRGB, IS_MULTIVIEW, CLIP_SPACE_FAR).
 #define SHADER_IS_SRGB false
 #define SHADER_SPACE_FAR 0.0
 #define OUTPUT_IS_MULTIVIEW false
+
+#define inv_projection_matrix scene_data.inv_projection_matrix
+
+// DISCARD in the material is resolved by the visibility pass
+#define discard
 
 // DEFERRED_LOCAL_SIZE == VisibilityPreprocessor::RECONSTRUCT_LOCAL_SIZE (the sort pass computes the dispatch args with it).
 layout(local_size_x = DEFERRED_LOCAL_SIZE, local_size_y = 1, local_size_z = 1) in;
@@ -363,6 +372,21 @@ vec3 InterpolateWithDeriv(BarycentricDeriv deriv, float v0, float v1, float v2)
   return ret;
 }
 
+void cluster_get_item_range(uint p_offset, out uint item_min, out uint item_max, out uint item_from, out uint item_to) {
+	uint item_min_max = cluster_buffer.data[p_offset];
+	item_min = item_min_max & 0xFFFFu;
+	item_max = item_min_max >> 16;
+
+	item_from = item_min >> 5;
+	item_to = (item_max == 0) ? 0 : ((item_max - 1) >> 5) + 1; //side effect of how it is stored, as item_max 0 means no elements
+}
+
+uint cluster_get_range_clip_mask(uint i, uint z_min, uint z_max) {
+	int local_min = clamp(int(z_min) - int(i) * 32, 0, 31);
+	int mask_width = min(int(z_max) - int(z_min), 32 - local_min);
+	return bitfieldInsert(uint(0), uint(0xFFFFFFFF), local_min, mask_width);
+}
+
 void main() {
 	uint local = gl_GlobalInvocationID.x;
 	if (local >= slot_counts.data[params.slot]) {
@@ -476,7 +500,7 @@ void main() {
 		}
 
 		if ((draw.flags & DRAW_FLAG_MULTIMESH_HAS_CUSTOM_DATA) != 0u) {
-			instance_custom = vec4(uintBitsToFloat(ld(draw.instance_addr, offset)), uintBitsToFloat(ld(draw.instance_addr, offset + 1)), uintBitsToFloat(ld(draw.instance_addr, offset + 2)), uintBitsToFloat(ld(draw.instance_addr, offset + 3)));;
+			instance_custom = vec4(uintBitsToFloat(ld(draw.instance_addr, offset)), uintBitsToFloat(ld(draw.instance_addr, offset + 1)), uintBitsToFloat(ld(draw.instance_addr, offset + 2)), uintBitsToFloat(ld(draw.instance_addr, offset + 3)));
 		}
 
 		//transpose
@@ -549,8 +573,7 @@ void main() {
 
 	//VERTEX SHADER RUN
 	// Per corner decode of the vertex shader inputs, then the per-vertex part of user's vertex_shader().
-	for (uint i = 0u; i < 3u; i++) 
-	{
+	for (uint i = 0u; i < 3u; i++) {
 		vec3 vertex_interp;
 		vec4 clip_position;
 		#ifdef NORMAL_USED
@@ -625,7 +648,7 @@ void main() {
 	#endif
 
 		{
-	#CODE : VERTEX
+#CODE : VERTEX
 		}
 
 	#ifdef NORMAL_USED
@@ -712,16 +735,19 @@ void main() {
 		}
 	}
 
-	vec2 pixel_ndc = (vec2(pixel) + 0.5) * scene_data_block.data.screen_pixel_size * 2.0 - 1.0;
+	vec2 pixel_center = vec2(pixel) + 0.5;
+	vec2 pixel_ndc = pixel_center * scene_data_block.data.screen_pixel_size * 2.0 - 1.0;
 	BarycentricDeriv barycentrics = CalcFullBary(clip_position_arr[0], clip_position_arr[1], clip_position_arr[2], pixel_ndc, 1.0 / scene_data_block.data.screen_pixel_size);
 
 	//Interpolated fragment shader inputs
 	vec3 vertex_interp = InterpolateWithoutDeriv(barycentrics, vertex_interp_arr[0], vertex_interp_arr[1], vertex_interp_arr[2]);
+	vec4 clip_position = InterpolateWithoutDeriv(barycentrics, clip_position_arr[0], clip_position_arr[1], clip_position_arr[2]);
+	vec4 frag_coord = vec4(pixel_center, clip_position.z / clip_position.w, 1.0 / clip_position.w);
 	#ifdef NORMAL_USED
 	vec3 normal_interp = InterpolateWithoutDeriv(barycentrics, normal_interp_arr[0], normal_interp_arr[1], normal_interp_arr[2]);
 	#endif
 	#if defined(COLOR_USED)
-	vec4 color_interp = InterpolateWithoutDeriv(barycentrics, color_interp_arr[0], color_interp_arr[1], color_interp_arr[2]);;
+	vec4 color_interp = InterpolateWithoutDeriv(barycentrics, color_interp_arr[0], color_interp_arr[1], color_interp_arr[2]);
 	#endif
 	#ifdef UV_USED
 	vec3 uv_interp_x = InterpolateWithDeriv(barycentrics, uv_interp_arr[0].x, uv_interp_arr[1].x, uv_interp_arr[2].x);
@@ -738,45 +764,18 @@ void main() {
 	vec3 binormal_interp = InterpolateWithoutDeriv(barycentrics, binormal_interp_arr[0], binormal_interp_arr[1], binormal_interp_arr[2]);
 	#endif
 	#ifdef MODE_DUAL_PARABOLOID
-	float dp_clip = InterpolateWithoutDeriv(barycentrics, dp_clip_arr[0], dp_clip_arr[1], dp_clip_arr[2]);;
+	float dp_clip = InterpolateWithoutDeriv(barycentrics, dp_clip_arr[0], dp_clip_arr[1], dp_clip_arr[2]);
 	#endif
 
 	#ifdef MODE_DUAL_PARABOLOID
 		if (dp_clip > 0.0) {
-			return; 
+			return;
 		}
 	#endif
 
-	// float normalizedSlotIdx = float(params.slot) / float(params.slot_count);
-	// imageStore(color_output, ivec2(pixel), vec4(normalizedSlotIdx, normalizedSlotIdx, normalizedSlotIdx, 1.0));
-
 	//FRAGMENT SHADER RUN
 	{
-		#define inv_projection_matrix scene_data.inv_projection_matrix
-
 		vec4 frag_color;
-
-		// Default to SPECULAR_SCHLICK_GGX.
-		#if !defined(SPECULAR_DISABLED) && !defined(SPECULAR_SCHLICK_GGX) && !defined(SPECULAR_TOON)
-		#define SPECULAR_SCHLICK_GGX
-		#endif
-
-		void cluster_get_item_range(uint p_offset, out uint item_min, out uint item_max, out uint item_from, out uint item_to) 
-		{
-			uint item_min_max = cluster_buffer.data[p_offset];
-			item_min = item_min_max & 0xFFFFu;
-			item_max = item_min_max >> 16;
-
-			item_from = item_min >> 5;
-			item_to = (item_max == 0) ? 0 : ((item_max - 1) >> 5) + 1; //side effect of how it is stored, as item_max 0 means no elements
-		}
-
-		uint cluster_get_range_clip_mask(uint i, uint z_min, uint z_max) 
-		{
-			int local_min = clamp(int(z_min) - int(i) * 32, 0, 31);
-			int mask_width = min(int(z_max) - int(z_min), 32 - local_min);
-			return bitfieldInsert(uint(0), uint(0xFFFFFFFF), local_min, mask_width);
-		}
 
 		{
 			uint instance_index = instance_slot;
@@ -850,7 +849,7 @@ void main() {
 
 			float normal_map_depth = 1.0;
 
-			vec2 screen_uv = gl_FragCoord.xy * scene_data.screen_pixel_size;
+			vec2 screen_uv = frag_coord.xy * scene_data.screen_pixel_size;
 
 		#ifdef ALPHA_SCISSOR_USED
 			float alpha_scissor_threshold = 1.0;
@@ -864,21 +863,10 @@ void main() {
 			float alpha_antialiasing_edge = 0.0;
 			vec2 alpha_texture_coordinate = vec2(0.0, 0.0);
 		#endif // ALPHA_ANTIALIASING_EDGE_USED
-
-			mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
-					scene_data.inv_view_matrix[1],
-					scene_data.inv_view_matrix[2],
+			mat4 read_model_matrix = transpose(mat4(in_model_matrix[0],
+					in_model_matrix[1],
+					in_model_matrix[2],
 					vec4(0.0, 0.0, 0.0, 1.0)));
-			mat4 read_model_matrix = transpose(mat4(instances.data[instance_index].transform[0],
-					instances.data[instance_index].transform[1],
-					instances.data[instance_index].transform[2],
-					vec4(0.0, 0.0, 0.0, 1.0)));
-
-			mat4 read_view_matrix = transpose(mat4(scene_data.view_matrix[0],
-					scene_data.view_matrix[1],
-					scene_data.view_matrix[2],
-					vec4(0.0, 0.0, 0.0, 1.0)));
-			vec2 read_viewport_size = scene_data.viewport_size;
 
 		//TODO: decide point/line rendering fate
 		// #ifdef POINT_COORD_USED
@@ -890,7 +878,7 @@ void main() {
 		// #endif
 
 			{
-		#CODE : FRAGMENT
+#CODE : FRAGMENT
 			}
 
 			float roughness = roughness_highp;
@@ -909,19 +897,6 @@ void main() {
 
 		#ifndef USE_SHADOW_TO_OPACITY
 
-		#ifdef ALPHA_SCISSOR_USED
-			if (alpha < alpha_scissor_threshold) {
-				discard;
-			}
-		#endif // ALPHA_SCISSOR_USED
-
-		// alpha hash can be used in unison with alpha antialiasing
-		#ifdef ALPHA_HASH_USED
-			vec3 object_pos = (inverse(read_model_matrix) * inv_view_matrix * vec4(vertex, 1.0)).xyz;
-			if (alpha < compute_alpha_hash_threshold(object_pos, alpha_hash_scale)) {
-				discard;
-			}
-		#endif // ALPHA_HASH_USED
 
 		// If we are not edge antialiasing, we need to remove the output alpha channel from scissor and hash
 		#if (defined(ALPHA_SCISSOR_USED) || defined(ALPHA_HASH_USED)) && !defined(ALPHA_ANTIALIASING_EDGE_USED)
@@ -929,11 +904,8 @@ void main() {
 		#endif
 
 		#ifdef ALPHA_ANTIALIASING_EDGE_USED
-		// If alpha scissor is used, we must further the edge threshold, otherwise we won't get any edge feather
-		#ifdef ALPHA_SCISSOR_USED
-			alpha_antialiasing_edge = clamp(alpha_scissor_threshold + alpha_antialiasing_edge, 0.0, 1.0);
-		#endif
-			alpha = compute_alpha_antialiasing_edge(alpha, alpha_texture_coordinate, alpha_antialiasing_edge);
+			// TODO: currently unsupported: requires derivatives (compute_alpha_antialiasing_edge() uses fwidth(alpha) and
+			// dFdx/dFdy(alpha_texture_coordinate)), the material's alpha is output as is.
 		#endif // ALPHA_ANTIALIASING_EDGE_USED
 
 		#endif // !USE_SHADOW_TO_OPACITY
@@ -967,18 +939,16 @@ void main() {
 
 		#endif
 
-		uvec2 cluster_pos = uvec2(pixel) >> implementation_data.cluster_shift;
-		uint cluster_offset = (implementation_data.cluster_width * cluster_pos.y + cluster_pos.x) * (implementation_data.max_cluster_element_count_div_32 + 32);
+			uvec2 cluster_pos = pixel >> implementation_data.cluster_shift;
+			uint cluster_offset = (implementation_data.cluster_width * cluster_pos.y + cluster_pos.x) * (implementation_data.max_cluster_element_count_div_32 + 32);
 
-		uint cluster_z = uint(clamp((-vertex.z / scene_data.z_far) * 32.0, 0.0, 31.0));
+			uint cluster_z = uint(clamp((-vertex.z / scene_data.z_far) * 32.0, 0.0, 31.0));
 
 			/////////////////////// LIGHTING //////////////////////////////
 
 		#ifdef NORMAL_USED
-			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER)) 
-			{
+			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER)) {
 				// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
-				return;
 			// 	//https://www.jp.square-enix.com/tech/library/pdf/ImprovedGeometricSpecularAA.pdf
 			// 	float roughness2 = roughness * roughness;
 			// 	vec3 dndu = dFdx(normal), dndv = dFdy(normal);
@@ -1004,7 +974,9 @@ void main() {
 			emission *= scene_data.emissive_exposure_normalization;
 		#endif
 
-		/////////////////////// AMBIENT / ENVIRONMENT (sky radiance) //////////////////////////////
+			/////////////////////// AMBIENT / ENVIRONMENT (sky radiance) //////////////////////////////
+
+		#ifndef MODE_UNSHADED
 
 		#ifndef AMBIENT_LIGHT_DISABLED
 		// Use bent normal for indirect lighting where possible
@@ -1032,20 +1004,19 @@ void main() {
 				ref_vec = scene_data.radiance_inverse_xform * ref_vec;
 
 		#ifdef USE_RADIANCE_OCTMAP_ARRAY
+
+				float roughness_lod, blend;
+
+				blend = modf(sqrt(roughness) * MAX_ROUGHNESS_LOD, roughness_lod);
+
 				// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
-
-				// float roughness_lod, blend;
-
-				// blend = modf(sqrt(roughness) * MAX_ROUGHNESS_LOD, roughness_lod);
-
 				// float ref_lod = vec3_to_oct_lod(dFdx(ref_vec), dFdy(ref_vec), scene_data_block.data.radiance_pixel_size);
-				// vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				// vec3 indirect_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod), ref_lod).rgb;
-				// vec3 indirect_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod + 1), ref_lod).rgb;
-				// indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
-				float roughness_lod = sqrt(roughness) * MAX_ROUGHNESS_LOD;
+				float ref_lod = 0.0;
 				vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				indirect_specular_light = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, roughness_lod).rgb;
+				vec3 indirect_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod), ref_lod).rgb;
+				vec3 indirect_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod + 1), ref_lod).rgb;
+				indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
+
 		#else
 				float roughness_lod = sqrt(roughness) * MAX_ROUGHNESS_LOD;
 				vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
@@ -1063,13 +1034,11 @@ void main() {
 				if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP)) {
 					vec3 ambient_dir = scene_data.radiance_inverse_xform * indirect_normal;
 		#ifdef USE_RADIANCE_OCTMAP_ARRAY
-				// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
-				// float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
-				// vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				// vec3 cubemap_ambient = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ambient_uv, MAX_ROUGHNESS_LOD), ambient_lod).rgb;
-				float roughness_lod = MAX_ROUGHNESS_LOD;
-				vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				vec3 cubemap_ambient = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ambient_uv, roughness_lod).rgb;
+						// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
+						// float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
+						float ambient_lod = 0.0;
+						vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+						vec3 cubemap_ambient = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ambient_uv, MAX_ROUGHNESS_LOD), ambient_lod).rgb;
 		#else
 					float roughness_lod = MAX_ROUGHNESS_LOD;
 					vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
@@ -1091,18 +1060,18 @@ void main() {
 				vec3 cc_radiance_ref_vec = scene_data.radiance_inverse_xform * cc_ref_vec;
 				float roughness_lod = sqrt(mix(0.001, 0.1, clearcoat_roughness)) * MAX_ROUGHNESS_LOD;
 		#ifdef USE_RADIANCE_OCTMAP_ARRAY
+
+				float lod, blend;
+				blend = modf(roughness_lod, lod);
+
 				// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
-
-				// float lod, blend;
-				// blend = modf(roughness_lod, lod);
-
 				// float ref_lod = vec3_to_oct_lod(dFdx(cc_radiance_ref_vec), dFdy(cc_radiance_ref_vec), scene_data_block.data.radiance_pixel_size);
-				// vec2 ref_uv = vec3_to_oct_with_border(cc_radiance_ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				// vec3 clearcoat_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod), ref_lod).rgb;
-				// vec3 clearcoat_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod + 1), ref_lod).rgb;
-				// vec3 clearcoat_light = mix(clearcoat_sample_a, clearcoat_sample_b, blend);
+				float ref_lod = 0.0;
 				vec2 ref_uv = vec3_to_oct_with_border(cc_radiance_ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				vec3 clearcoat_light = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, roughness_lod).rgb;
+				vec3 clearcoat_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod), ref_lod).rgb;
+				vec3 clearcoat_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod + 1), ref_lod).rgb;
+				vec3 clearcoat_light = mix(clearcoat_sample_a, clearcoat_sample_b, blend);
+
 		#else
 				vec2 ref_uv = vec3_to_oct_with_border(cc_radiance_ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
 				vec3 clearcoat_light = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, roughness_lod).rgb;
@@ -1114,7 +1083,7 @@ void main() {
 
 			// SSAO (computed by a compute pass after the depth pre-pass).
 			if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO)) {
-				float ssao = textureLod(sampler2D(ao_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0).r;
+				float ssao = textureLod(sampler2D(ao_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0).r;
 				ao = min(ao, ssao);
 				ao_light_affect = mix(ao_light_affect, max(ao_light_affect, implementation_data.ssao_light_affect), implementation_data.ssao_ao_affect);
 			}
@@ -1219,8 +1188,11 @@ void main() {
 			}
 
 		#endif // !AMBIENT_LIGHT_DISABLED
+		#endif // !MODE_UNSHADED
 
 			/////////////////////// DIRECT LIGHTS (directional + clustered omni/spot) //////////////////////////////
+
+		#ifndef MODE_UNSHADED
 
 			{ // Directional light.
 
@@ -1290,7 +1262,7 @@ void main() {
 
 							pssm_coord /= pssm_coord.w;
 
-							shadow = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor + (1.0 - blur_factor) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, pixel);
+							shadow = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor + (1.0 - blur_factor) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, frag_coord);
 
 							if (directional_lights.data[i].blend_splits) {
 								float pssm_blend;
@@ -1324,7 +1296,7 @@ void main() {
 
 								pssm_coord /= pssm_coord.w;
 
-								float shadow2 = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, pixel);
+								float shadow2 = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, frag_coord);
 								shadow = mix(shadow, shadow2, pssm_blend);
 							}
 						}
@@ -1416,7 +1388,7 @@ void main() {
 							continue; //not masked
 						}
 
-						light_process_omni(light_index, vertex, view, normal, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, energy_compensation,
+						light_process_omni(light_index, vertex, view, normal, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, energy_compensation, frag_coord,
 		#ifdef LIGHT_BACKLIGHT_USED
 								backlight,
 		#endif
@@ -1468,7 +1440,7 @@ void main() {
 							continue; //not masked
 						}
 
-						light_process_spot(light_index, vertex, view, normal, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, energy_compensation,
+						light_process_spot(light_index, vertex, view, normal, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, energy_compensation, frag_coord,
 		#ifdef LIGHT_BACKLIGHT_USED
 								backlight,
 		#endif
@@ -1487,12 +1459,14 @@ void main() {
 				}
 			}
 
+		#endif // !MODE_UNSHADED
+
 		#ifdef USE_SHADOW_TO_OPACITY
-		alpha = min(alpha, clamp(length(ambient_light), 0.0, 1.0));
+			alpha = min(alpha, clamp(length(ambient_light), 0.0, 1.0));
 
 		#if defined(ALPHA_SCISSOR_USED)
 			if (alpha < alpha_scissor_threshold) {
-				discard;
+				return;
 			}
 		#endif // ALPHA_SCISSOR_USED
 

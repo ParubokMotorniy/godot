@@ -1147,7 +1147,16 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 	// }
 
 	/* Opaque deferred pass */
-	//TODO: clear appropriate buffers
+
+	if (!load_color) {
+		Vector<Color> c;
+		Color cc = clear_color.srgb_to_linear();
+		cc.a = 0;
+		c.push_back(cc);
+		RD::get_singleton()->draw_list_begin(color_framebuffer, RD::DRAW_CLEAR_COLOR_ALL, c, 0.0f, 0, p_render_data->render_region);
+		RD::get_singleton()->draw_list_end();
+	}
+
 	if (deferred_supported && rb_data->sort.slot_count > 0) {
 		RENDER_TIMESTAMP("Render Deferred Opaque Pass");
 		RD::get_singleton()->draw_command_begin_label("Render Deferred Opaque Pass");

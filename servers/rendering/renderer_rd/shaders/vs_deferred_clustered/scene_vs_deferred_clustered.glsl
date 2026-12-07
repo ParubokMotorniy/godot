@@ -503,6 +503,7 @@ layout(location = 11) in flat uint instance_call_index;
 #define inv_projection_matrix scene_data.inv_projection_matrix
 
 #define front_facing gl_FrontFacing
+#define frag_coord gl_FragCoord
 
 #ifdef MATERIAL_UNIFORMS_USED
 /* clang-format off */

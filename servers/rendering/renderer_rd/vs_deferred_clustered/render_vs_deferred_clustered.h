@@ -48,6 +48,10 @@
 #define RB_TEX_NORMAL_ROUGHNESS SNAME("normal_roughness")
 
 #define RB_BUF_VISIBILITY SNAME("visibility_buffer")
+#define RB_TEX_VS_ALBEDO SNAME("vs_albedo")
+#define RB_TEX_VS_NORMAL SNAME("vs_normal")
+#define RB_TEX_VS_POSITION SNAME("vs_position")
+#define RB_TEX_VS_ORM SNAME("vs_orm")
 
 namespace RendererSceneRenderImplementation {
 
@@ -120,6 +124,23 @@ public:
 		void ensure_visibility_buffer();
 		bool has_visibility_buffer() const { return render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_BUF_VISIBILITY); }
 		RID get_visibility_buffer() const { return render_buffers->get_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_BUF_VISIBILITY); }
+
+		void ensure_deferred_textures();
+		bool has_dr_albedo() const { return render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ALBEDO); }
+		RID get_dr_albedo() const { return render_buffers->get_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ALBEDO); }
+		RID get_dr_albedo(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ALBEDO, p_layer, 0); }
+
+		bool has_dr_normal() const { return render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_NORMAL); }
+		RID get_dr_normal() const { return render_buffers->get_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_NORMAL); }
+		RID get_dr_normal(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_NORMAL, p_layer, 0); }
+
+		bool has_dr_position() const { return render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_POSITION); }
+		RID get_dr_position() const { return render_buffers->get_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_POSITION); }
+		RID get_dr_position(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_POSITION, p_layer, 0); }
+
+		bool has_dr_orm() const { return render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ORM); }
+		RID get_dr_orm() const { return render_buffers->get_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ORM); }
+		RID get_dr_orm(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ORM, p_layer, 0); }
 
 		RID get_color_texture() const { return render_buffers->get_internal_texture(); }
 

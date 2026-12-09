@@ -72,7 +72,11 @@ layout(set = 1, binding = 27, std430) restrict readonly buffer GeometryRecords {
 }
 geometry_records;
 
-layout(rgba16f, set = 1, binding = 28) uniform restrict writeonly image2D color_output;
+layout(rgba16f, set = 1, binding = 28) uniform image2D color_output;
+layout(rgba16f, set = 1, binding = 29) uniform restrict writeonly image2D albedo_output;
+layout(rgba8, set = 1, binding = 30) uniform restrict writeonly image2D normal_output;
+layout(rgba8, set = 1, binding = 31) uniform restrict writeonly image2D orm_output;
+layout(rgba16f, set = 1, binding = 32) uniform restrict writeonly image2D position_output;
 
 #ifdef MATERIAL_UNIFORMS_USED
 /* clang-format off */
@@ -385,6 +389,25 @@ uint cluster_get_range_clip_mask(uint i, uint z_min, uint z_max) {
 	int local_min = clamp(int(z_min) - int(i) * 32, 0, 31);
 	int mask_width = min(int(z_max) - int(z_min), 32 - local_min);
 	return bitfieldInsert(uint(0), uint(0xFFFFFFFF), local_min, mask_width);
+}
+
+vec3 encode24(vec3 v) {
+	// Unsigned normal (handles most symmetry)
+	vec3 vNormalUns = abs(v);
+	// Get the major axis for our collapsed cubemap lookup
+	float maxNAbs = max(vNormalUns.z, max(vNormalUns.x, vNormalUns.y));
+	// Get the collapsed cubemap texture coordinates
+	vec2 vTexCoord = vNormalUns.z < maxNAbs ? (vNormalUns.y < maxNAbs ? vNormalUns.yz : vNormalUns.xz) : vNormalUns.xy;
+	vTexCoord /= maxNAbs;
+	vTexCoord = vTexCoord.x < vTexCoord.y ? vTexCoord.yx : vTexCoord.xy;
+	// Stretch:
+	vTexCoord.y /= vTexCoord.x;
+	float fFittingScale = texture(sampler2D(best_fit_normal_texture, SAMPLER_NEAREST_CLAMP), vTexCoord).r;
+	// Make vector touch unit cube
+	vec3 result = v / maxNAbs;
+	// scale the normal to get the best fit
+	result *= fFittingScale;
+	return result;
 }
 
 void main() {
@@ -1140,6 +1163,24 @@ void main() {
 
 			// convert ao to direct light ao
 			ao = mix(1.0, ao, ao_light_affect);
+
+		//TODO: when shading correctness is validated, consider compressing the written G-buffer 
+		//TODO: consider writing a thinner G-buffer, without material-specific data, and reevaluate it in the lighting instead
+		#ifdef MODE_UNSHADED
+			imageStore(color_output, ivec2(pixel), vec4(albedo, alpha));
+			imageStore(albedo_output, ivec2(pixel), vec4(0.0)); // use albedo_out.w to test for unshaded.  #106230
+			imageStore(orm_output, ivec2(pixel), vec4(0.0, 0.0, 0.0, 0.0));
+			imageStore(normal_output, ivec2(pixel), vec4(encode24(normal) * 0.5 + 0.5, 1.0));
+		#else // MODE_UNSHADED
+			imageStore(color_output, ivec2(pixel), vec4(emission + ambient_light + diffuse_light /*+ specular_light*/, alpha));
+			imageStore(albedo_output, ivec2(pixel), vec4(albedo, 1.0));
+			imageStore(orm_output, ivec2(pixel), vec4(ao, roughness, metallic, specular));
+			imageStore(normal_output, ivec2(pixel), vec4(encode24(normal) * 0.5 + 0.5, 0.0));
+		#endif //MODE_UNSHADED
+
+			imageStore(position_output, ivec2(pixel), vec4(vertex, 0.0));
+
+//////////////////////////////////////////////////////////////////////////////////////////////
 
 			//this saves some VGPRs
 			vec3 f0 = F0(metallic, specular, albedo);

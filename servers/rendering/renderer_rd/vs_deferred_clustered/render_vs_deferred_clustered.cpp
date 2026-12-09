@@ -63,6 +63,37 @@ void RendererSceneRenderImplementation::RenderVsDeferredClustered::RenderBufferD
 	}
 }
 
+void RenderVsDeferredClustered::RenderVsDeferredClustered::RenderBufferDataVsDeferredClustered::ensure_deferred_textures() {
+	ERR_FAIL_NULL(render_buffers);
+	//TODO: address AA support in the future 
+	// ERR_FAIL_COND(render_buffers->get_msaa_3d() != RS::VIEWPORT_MSAA_DISABLED);
+
+	const uint32_t usage_bits = render_buffers->get_color_usage_bits(false, false, true) | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+
+	if (!render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ALBEDO)) {
+		const RD::DataFormat albedo_format = render_buffers->get_base_data_format();;
+		render_buffers->create_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ALBEDO, albedo_format, usage_bits);
+	}
+
+	//TODO bring SSAO support back (+ normal/roughness when SSAO needs it)
+	if (!render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_NORMAL)) {
+		const RD::DataFormat normal_format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		render_buffers->create_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_NORMAL, normal_format, usage_bits);
+	}
+
+	//TODO: may want to compress the position as well
+	if (!render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_POSITION)) {
+		const RD::DataFormat pos_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT; 
+		uint32_t pos_usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		render_buffers->create_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_POSITION, pos_format, pos_usage_bits);
+	}
+
+	if (!render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ORM)) {
+		const RD::DataFormat orm_format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		render_buffers->create_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ORM, orm_format, usage_bits);
+	}
+}
+
 void RenderVsDeferredClustered::RenderBufferDataVsDeferredClustered::free_data() {
 	// JIC, should already have been cleared
 	if (render_buffers) {
@@ -123,6 +154,7 @@ RID RenderVsDeferredClustered::RenderBufferDataVsDeferredClustered::get_depth_fb
 RID RendererSceneRenderImplementation::RenderVsDeferredClustered::RenderBufferDataVsDeferredClustered::get_visibility_fb() {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_visibility_buffer();
+	ensure_deferred_textures();
 	return FramebufferCacheRD::get_singleton()->get_cache(render_buffers->get_depth_texture(), get_visibility_buffer());
 }
 
@@ -1068,7 +1100,6 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 	}
 
 	/* 1. Visibility pass  */
-	//TODO bring SSAO support back (+ normal/roughness when SSAO needs it)
 	{
 		RENDER_TIMESTAMP("Visibility Determination Pass");
 		RD::get_singleton()->draw_command_begin_label("Visibility Determination Pass");
@@ -1160,6 +1191,12 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 	if (deferred_supported && rb_data->sort.slot_count > 0) {
 		RENDER_TIMESTAMP("Render Deferred Opaque Pass");
 		RD::get_singleton()->draw_command_begin_label("Render Deferred Opaque Pass");
+
+		const uint32_t view_count = rb->get_view_count();
+		RD::get_singleton()->texture_clear(rb_data->get_dr_albedo(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
+		RD::get_singleton()->texture_clear(rb_data->get_dr_normal(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
+		RD::get_singleton()->texture_clear(rb_data->get_dr_position(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
+		RD::get_singleton()->texture_clear(rb_data->get_dr_orm(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
 
 		uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, screen_size, screen_size, p_default_bg_color, true);
 		RID rp_uniform_set = _setup_deferred_shading_uniform_set(rb_data.ptr(), p_render_data, radiance_texture, samplers, opaque_pass_uniform_buffer_index);
@@ -1591,6 +1628,11 @@ RID RenderVsDeferredClustered::_setup_deferred_shading_uniform_set(const RenderB
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, p_rb_data->deferred_records.draw_records));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, p_rb_data->deferred_records.geometry_records));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 28, p_rb_data->get_color_texture()));
+
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 29, p_rb_data->get_dr_albedo()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, p_rb_data->get_dr_normal()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, p_rb_data->get_dr_orm()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, p_rb_data->get_dr_position()));
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.deferred_scene_shader.get_shader_rd(), RENDER_PASS_UNIFORM_SET, uniforms);
 }

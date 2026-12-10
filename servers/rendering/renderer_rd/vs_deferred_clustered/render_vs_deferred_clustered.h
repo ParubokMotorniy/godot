@@ -50,7 +50,8 @@
 #define RB_BUF_VISIBILITY SNAME("visibility_buffer")
 #define RB_TEX_VS_ALBEDO SNAME("vs_albedo")
 #define RB_TEX_VS_NORMAL SNAME("vs_normal")
-#define RB_TEX_VS_POSITION SNAME("vs_position")
+#define RB_TEX_VS_EXTENDED SNAME("vs_extended")
+#define RB_TEX_VS_FLAGS SNAME("vs_flags")
 #define RB_TEX_VS_ORM SNAME("vs_orm")
 
 namespace RendererSceneRenderImplementation {
@@ -134,15 +135,19 @@ public:
 		RID get_dr_normal() const { return render_buffers->get_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_NORMAL); }
 		RID get_dr_normal(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_NORMAL, p_layer, 0); }
 
-		bool has_dr_position() const { return render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_POSITION); }
-		RID get_dr_position() const { return render_buffers->get_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_POSITION); }
-		RID get_dr_position(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_POSITION, p_layer, 0); }
+		bool has_dr_extended() const { return render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_EXTENDED); }
+		RID get_dr_extended() const { return render_buffers->get_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_EXTENDED); }
+
+		bool has_dr_flags() const { return render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_FLAGS); }
+		RID get_dr_flags() const { return render_buffers->get_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_FLAGS); }
+		RID get_dr_flags(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_FLAGS, p_layer, 0); }
 
 		bool has_dr_orm() const { return render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ORM); }
 		RID get_dr_orm() const { return render_buffers->get_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ORM); }
 		RID get_dr_orm(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ORM, p_layer, 0); }
 
 		RID get_color_texture() const { return render_buffers->get_internal_texture(); }
+		RID get_depth_texture() const { return render_buffers->get_depth_texture(); }
 
 		RID get_color_fb();
 		RID get_depth_fb(bool p_normal_roughness);
@@ -167,12 +172,13 @@ private:
 
 	RID render_base_uniform_set;
 	RID deferred_render_base_uniform_set;
+	RID deferred_lighting_base_uniform_set;
 
 	void _update_render_base_uniform_set();
 
 	LocalVector<RD::Uniform> _build_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas = false);
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas = false);
-	RID _setup_deferred_shading_uniform_set(const RenderBufferDataVsDeferredClustered *p_rb_data, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index);
+	RID _setup_deferred_shading_uniform_set(const RenderBufferDataVsDeferredClustered *p_rb_data, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, RID p_shader);
 
 	struct BestFitNormal {
 		BestFitNormalShaderRD shader;
@@ -431,6 +437,7 @@ private:
 
 	void _fill_deferred_records(RenderBufferDataVsDeferredClustered *p_rb_data);
 	void _deferred_compute_list(RenderBufferDataVsDeferredClustered *p_rb_data, RID p_render_pass_uniform_set);
+	void _deferred_lighting_compute_list(const Size2i &p_screen_size, RID p_render_pass_uniform_set);
 
 	void _fill_instance_data(RenderListType p_render_list, int *p_render_info = nullptr, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false);

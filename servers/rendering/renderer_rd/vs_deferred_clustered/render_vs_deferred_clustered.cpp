@@ -81,11 +81,15 @@ void RenderVsDeferredClustered::RenderVsDeferredClustered::RenderBufferDataVsDef
 		render_buffers->create_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_NORMAL, normal_format, usage_bits);
 	}
 
-	//TODO: may want to compress the position as well
-	if (!render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_POSITION)) {
-		const RD::DataFormat pos_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT; 
-		uint32_t pos_usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
-		render_buffers->create_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_POSITION, pos_format, pos_usage_bits);
+	if (!render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_EXTENDED)) {
+		const RD::DataFormat extended_format = RD::DATA_FORMAT_R32G32B32A32_UINT;
+		render_buffers->create_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_EXTENDED, extended_format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT);
+	}
+
+	// Per pixel flags (DEFERRED_FLAG_*) 0 = not written.
+	if (!render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_FLAGS)) {
+		const RD::DataFormat flags_format = RD::DATA_FORMAT_R32_UINT;
+		render_buffers->create_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_FLAGS, flags_format, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
 	}
 
 	if (!render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ORM)) {
@@ -573,6 +577,17 @@ void RenderVsDeferredClustered::_deferred_compute_list(RenderBufferDataVsDeferre
 		rd->compute_list_dispatch_indirect(compute_list, sort.dispatch_args_buffer, slot * RendererRD::VisibilityPreprocessor::DISPATCH_ARGS_STRIDE);
 	}
 
+	rd->compute_list_end();
+}
+
+void RenderVsDeferredClustered::_deferred_lighting_compute_list(const Size2i &p_screen_size, RID p_render_pass_uniform_set) {
+	RenderingDevice *rd = RD::get_singleton();
+
+	RD::ComputeListID compute_list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(compute_list, scene_shader.deferred_scene_shader.get_lighting_pipeline());
+	rd->compute_list_bind_uniform_set(compute_list, deferred_lighting_base_uniform_set, SCENE_UNIFORM_SET);
+	rd->compute_list_bind_uniform_set(compute_list, p_render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
+	rd->compute_list_dispatch_threads(compute_list, p_screen_size.x, p_screen_size.y, 1);
 	rd->compute_list_end();
 }
 
@@ -1195,12 +1210,18 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 		const uint32_t view_count = rb->get_view_count();
 		RD::get_singleton()->texture_clear(rb_data->get_dr_albedo(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
 		RD::get_singleton()->texture_clear(rb_data->get_dr_normal(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
-		RD::get_singleton()->texture_clear(rb_data->get_dr_position(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
+		RD::get_singleton()->texture_clear(rb_data->get_dr_flags(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
 		RD::get_singleton()->texture_clear(rb_data->get_dr_orm(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
 
 		uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, screen_size, screen_size, p_default_bg_color, true);
-		RID rp_uniform_set = _setup_deferred_shading_uniform_set(rb_data.ptr(), p_render_data, radiance_texture, samplers, opaque_pass_uniform_buffer_index);
+		RID rp_uniform_set = _setup_deferred_shading_uniform_set(rb_data.ptr(), p_render_data, radiance_texture, samplers, opaque_pass_uniform_buffer_index, scene_shader.deferred_scene_shader.get_shader_rd());
 		_deferred_compute_list(rb_data.ptr(), rp_uniform_set);
+
+		// Screen space effects working on the G-buffer (SSAO, SSIL/SSR, GI, ...) go here, between the texturing and the
+		// lighting pass: the G-buffer is the only input of the lighting pass.
+
+		RID lighting_rp_uniform_set = _setup_deferred_shading_uniform_set(rb_data.ptr(), p_render_data, radiance_texture, samplers, opaque_pass_uniform_buffer_index, scene_shader.deferred_scene_shader.get_lighting_shader_rd());
+		_deferred_lighting_compute_list(screen_size, lighting_rp_uniform_set);
 
 		RD::get_singleton()->draw_command_end_label();
 	}
@@ -1514,6 +1535,10 @@ void RenderVsDeferredClustered::base_uniforms_changed() {
 		RD::get_singleton()->free_rid(deferred_render_base_uniform_set);
 	}
 	deferred_render_base_uniform_set = RID();
+	if (!deferred_lighting_base_uniform_set.is_null() && RD::get_singleton()->uniform_set_is_valid(deferred_lighting_base_uniform_set)) {
+		RD::get_singleton()->free_rid(deferred_lighting_base_uniform_set);
+	}
+	deferred_lighting_base_uniform_set = RID();
 }
 
 void RenderVsDeferredClustered::_update_render_base_uniform_set() {
@@ -1539,6 +1564,11 @@ void RenderVsDeferredClustered::_update_render_base_uniform_set() {
 			RD::get_singleton()->free_rid(deferred_render_base_uniform_set);
 		}
 		deferred_render_base_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, scene_shader.deferred_scene_shader.get_shader_rd(), SCENE_UNIFORM_SET);
+
+		if (deferred_lighting_base_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(deferred_lighting_base_uniform_set)) {
+			RD::get_singleton()->free_rid(deferred_lighting_base_uniform_set);
+		}
+		deferred_lighting_base_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, scene_shader.deferred_scene_shader.get_lighting_shader_rd(), SCENE_UNIFORM_SET);
 	}
 }
 
@@ -1618,7 +1648,7 @@ LocalVector<RD::Uniform> RendererSceneRenderImplementation::RenderVsDeferredClus
 	return std::move(uniforms);
 }
 
-RID RenderVsDeferredClustered::_setup_deferred_shading_uniform_set(const RenderBufferDataVsDeferredClustered *p_rb_data, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index) {
+RID RenderVsDeferredClustered::_setup_deferred_shading_uniform_set(const RenderBufferDataVsDeferredClustered *p_rb_data, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, RID p_shader) {
 	LocalVector<RD::Uniform> uniforms = _build_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, p_radiance_texture, p_samplers, p_uniform_buffer_index, true);
 
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 22, p_rb_data->get_visibility_buffer()));
@@ -1632,9 +1662,11 @@ RID RenderVsDeferredClustered::_setup_deferred_shading_uniform_set(const RenderB
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 29, p_rb_data->get_dr_albedo()));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, p_rb_data->get_dr_normal()));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 31, p_rb_data->get_dr_orm()));
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, p_rb_data->get_dr_position()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, p_rb_data->get_dr_extended()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 33, p_rb_data->get_dr_flags()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 34, p_rb_data->get_depth_texture()));
 
-	return UniformSetCacheRD::get_singleton()->get_cache_vec(scene_shader.deferred_scene_shader.get_shader_rd(), RENDER_PASS_UNIFORM_SET, uniforms);
+	return UniformSetCacheRD::get_singleton()->get_cache_vec(p_shader, RENDER_PASS_UNIFORM_SET, uniforms);
 }
 
 RID RenderVsDeferredClustered::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas) {

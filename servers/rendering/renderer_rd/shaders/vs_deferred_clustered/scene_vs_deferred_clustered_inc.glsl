@@ -54,15 +54,20 @@ bool sc_multimesh_has_custom_data() {
 
 /* Set 0: Base Pass (never changes) */
 
+// The deferred shading pass is built in two variants: DEFERRED_PASS_TEXTURING and DEFERRED_PASS_LIGHTING
+
+#ifndef DEFERRED_PASS_TEXTURING
 #include "../light_data_inc.glsl"
 
 layout(set = 0, binding = 0) uniform sampler shadow_sampler;
+#endif
 
 #define INSTANCE_FLAGS_NON_UNIFORM_SCALE (1 << 4)
 #define INSTANCE_FLAGS_FADE_SHIFT 24
 
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO (1 << 0)
 
+#ifndef DEFERRED_PASS_TEXTURING
 layout(set = 0, binding = 1, std430) restrict readonly buffer OmniLights {
 	LightData data[];
 }
@@ -79,10 +84,15 @@ layout(set = 0, binding = 3, std140) uniform DirectionalLights {
 directional_lights;
 
 layout(set = 0, binding = 4) uniform sampler DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP;
+#endif
 
+#ifndef DEFERRED_PASS_LIGHTING
 layout(set = 0, binding = 5) uniform texture2D best_fit_normal_texture;
+#endif
 
+#ifndef DEFERRED_PASS_TEXTURING
 layout(set = 0, binding = 6) uniform texture2D dfg;
+#endif
 
 /* Set 1: Render Pass (changes per render pass) */
 
@@ -92,6 +102,7 @@ layout(set = 1, binding = 0, std140) uniform SceneDataBlock {
 }
 scene_data_block;
 
+#ifndef DEFERRED_PASS_TEXTURING
 struct ImplementationData {
 	uint cluster_shift;
 	uint cluster_width;
@@ -110,6 +121,7 @@ layout(set = 1, binding = 1, std140) uniform ImplementationDataBlock {
 implementation_data_block;
 
 #define implementation_data implementation_data_block.data
+#endif
 
 struct InstanceData {
 	mat3x4 transform;
@@ -130,6 +142,7 @@ layout(set = 1, binding = 2, std430) buffer restrict readonly InstanceDataBuffer
 }
 instances;
 
+#ifndef DEFERRED_PASS_TEXTURING
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 
 layout(set = 1, binding = 3) uniform texture2DArray radiance_octmap;
@@ -148,6 +161,7 @@ layout(set = 1, binding = 6, std430) buffer restrict readonly ClusterBuffer {
 	uint data[];
 }
 cluster_buffer;
+#endif
 
 layout(set = 1, binding = 7 + 0) uniform sampler SAMPLER_NEAREST_CLAMP;
 layout(set = 1, binding = 7 + 1) uniform sampler SAMPLER_LINEAR_CLAMP;
@@ -162,9 +176,12 @@ layout(set = 1, binding = 7 + 9) uniform sampler SAMPLER_LINEAR_WITH_MIPMAPS_REP
 layout(set = 1, binding = 7 + 10) uniform sampler SAMPLER_NEAREST_WITH_MIPMAPS_ANISOTROPIC_REPEAT;
 layout(set = 1, binding = 7 + 11) uniform sampler SAMPLER_LINEAR_WITH_MIPMAPS_ANISOTROPIC_REPEAT;
 
+#ifndef DEFERRED_PASS_LIGHTING
 // Referenced by BaseMaterial3D proximity fade / refraction (hint_depth_texture / hint_screen_texture), always default textures.
 layout(set = 1, binding = 19) uniform texture2D depth_buffer;
 layout(set = 1, binding = 20) uniform texture2D color_buffer;
+#endif
+#ifndef DEFERRED_PASS_TEXTURING
 layout(set = 1, binding = 21) uniform texture2D ao_buffer;
 
 // https://google.github.io/filament/Filament.html#toc5.3.4.7
@@ -178,12 +195,15 @@ vec3 prefiltered_dfg(float lod, float NoV) {
 vec3 get_energy_compensation(vec3 f0, float env) {
 	return 1.0 + f0 * (1.0 / env - 1.0);
 }
+#endif
 
 /* Set 2 Skeleton & Instancing (can change per item) */
 
+#ifndef DEFERRED_PASS_LIGHTING
 layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {
 	vec4 data[];
 }
 transforms;
+#endif
 
 /* Set 3 User Material */

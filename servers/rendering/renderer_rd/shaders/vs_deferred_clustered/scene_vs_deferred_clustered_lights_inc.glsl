@@ -64,6 +64,9 @@ hvec3 f0_Clear_Coat_To_Surface(hvec3 f0) {
 }
 
 void light_compute(hvec3 N, hvec3 L, hvec3 V, hvec3 light_color, bool is_directional, half attenuation, hvec3 f0, half roughness, half metallic, half specular_amount, hvec3 albedo, inout half alpha, hvec3 energy_compensation,
+#ifdef DEFERRED_SHADING_PASS
+		uint lighting_flags,
+#endif
 #ifdef LIGHT_BACKLIGHT_USED
 		hvec3 backlight,
 #endif
@@ -81,9 +84,14 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, hvec3 light_color, bool is_directi
 	half cNdotV = max(dot(N, V), half(1e-4));
 
 #if defined(LIGHT_RIM_USED)
+#ifdef DEFERRED_SHADING_PASS
+	if ((lighting_flags & DEFERRED_FLAG_RIM) != 0u)
+#endif
+	{
 	// Epsilon min to prevent pow(0, 0) singularity which results in undefined behavior.
 	half rim_light = pow(max(half(1e-4), half(1.0) - cNdotV), max(half(0.0), (half(1.0) - roughness) * half(16.0)));
 	diffuse_light += rim_light * rim * mix(hvec3(1.0), albedo, rim_tint) * light_color;
+	}
 #endif
 
 	half cc_attenuation = half(1.0);
@@ -91,7 +99,7 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, hvec3 light_color, bool is_directi
 	// We skip checking on attenuation on directional lights to avoid a branch that is not as beneficial for directional lights as the other ones.
 	if (is_directional || attenuation > HALF_FLT_MIN) {
 		half cNdotL = max(NdotL, half(0.0));
-#if defined(DIFFUSE_BURLEY) || defined(SPECULAR_SCHLICK_GGX) || defined(LIGHT_CLEARCOAT_USED)
+#if defined(DIFFUSE_BURLEY) || defined(SPECULAR_SCHLICK_GGX) || defined(LIGHT_CLEARCOAT_USED) || defined(DEFERRED_SHADING_PASS)
 		hvec3 H = normalize(V + L);
 		half cLdotH = clamp(dot(L, H), half(0.0), half(1.0));
 #endif
@@ -102,18 +110,39 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, hvec3 light_color, bool is_directi
 		half ccNdotH = clamp(dot(vertex_normal, H), half(0.0), half(1.0));
 		half cLdotH5 = SchlickFresnel(cLdotH);
 
+#ifdef DEFERRED_SHADING_PASS
+		if ((lighting_flags & DEFERRED_FLAG_CLEARCOAT) != 0u)
+#endif
+		{
 		half Dr = D_GGX(ccNdotH, half(mix(half(0.001), half(0.1), clearcoat_roughness)), vertex_normal, H);
 		half Gr = V_Kelemen(cLdotH);
 		half Fr = mix(half(0.04), half(1.0), cLdotH5) * clearcoat;
 		cc_attenuation = half(1.0) - Fr;
 		half clearcoat_specular_brdf_NL = Dr * Gr * Fr * ccNdotL;
 		specular_light += clearcoat_specular_brdf_NL * light_color * attenuation * specular_amount;
+		}
 #endif // LIGHT_CLEARCOAT_USED
 
 		if (metallic < half(1.0)) {
 			half diffuse_brdf_NL; // BRDF times N.L for calculating diffuse radiance
 
-#if defined(DIFFUSE_LAMBERT_WRAP)
+#if defined(DEFERRED_SHADING_PASS)
+			uint diffuse_mode = lighting_flags & DEFERRED_FLAG_DIFFUSE_MASK;
+			if (diffuse_mode == DEFERRED_FLAG_DIFFUSE_LAMBERT_WRAP) {
+				half op_roughness = half(1.0) + roughness;
+				diffuse_brdf_NL = max(half(0.0), (NdotL + roughness) / (op_roughness * op_roughness)) * half(1.0 / M_PI);
+			} else if (diffuse_mode == DEFERRED_FLAG_DIFFUSE_TOON) {
+				diffuse_brdf_NL = smoothstep(-roughness, max(roughness, half(0.01)), NdotL) * half(1.0 / M_PI);
+			} else if (diffuse_mode == DEFERRED_FLAG_DIFFUSE_BURLEY) {
+				half FD90_minus_1 = half(2.0) * cLdotH * cLdotH * roughness - half(0.5);
+				half FdV = half(1.0) + FD90_minus_1 * SchlickFresnel(cNdotV);
+				half FdL = half(1.0) + FD90_minus_1 * SchlickFresnel(cNdotL);
+				diffuse_brdf_NL = half(1.0 / M_PI) * FdV * FdL * cNdotL;
+			} else {
+				// lambert
+				diffuse_brdf_NL = cNdotL * half(1.0 / M_PI);
+			}
+#elif defined(DIFFUSE_LAMBERT_WRAP)
 			// Energy conserving lambert wrap shader.
 			// https://web.archive.org/web/20210228210901/http://blog.stevemcauley.com/2011/12/03/energy-conserving-wrapped-diffuse/
 			half op_roughness = half(1.0) + roughness;
@@ -137,6 +166,9 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, hvec3 light_color, bool is_directi
 			diffuse_light += light_color * diffuse_brdf_NL * attenuation * cc_attenuation;
 
 #if defined(LIGHT_BACKLIGHT_USED)
+#ifdef DEFERRED_SHADING_PASS
+			if ((lighting_flags & DEFERRED_FLAG_BACKLIGHT) != 0u)
+#endif
 			diffuse_light += light_color * (hvec3(1.0 / M_PI) - diffuse_brdf_NL) * backlight * attenuation;
 #endif
 		}
@@ -147,6 +179,17 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, hvec3 light_color, bool is_directi
 #endif
 			// Apply specular light.
 			// FIXME: roughness == 0 should not disable specular light entirely
+#if defined(DEFERRED_SHADING_PASS)
+			uint specular_mode = lighting_flags & DEFERRED_FLAG_SPECULAR_MASK;
+			if (specular_mode == DEFERRED_FLAG_SPECULAR_TOON) {
+				hvec3 R = normalize(-reflect(L, N));
+				half RdotV = dot(R, V);
+				half mid = half(1.0) - roughness;
+				mid *= mid;
+				half intensity = smoothstep(mid - roughness * half(0.5), mid + roughness * half(0.5), RdotV) * mid;
+				diffuse_light += light_color * intensity * attenuation * specular_amount; // write to diffuse_light, as in toon shading you generally want no reflection
+			} else if (specular_mode == DEFERRED_FLAG_SPECULAR_SCHLICK_GGX) // The deferred shading pass defines SPECULAR_SCHLICK_GGX only: the block below.
+#endif
 #if defined(SPECULAR_TOON)
 			hvec3 R = normalize(-reflect(L, N));
 			half RdotV = dot(R, V);
@@ -159,9 +202,25 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, hvec3 light_color, bool is_directi
 			// Do nothing.
 
 #elif defined(SPECULAR_SCHLICK_GGX)
+			{
 			// shlick+ggx as default
 			half alpha_ggx = roughness * roughness;
-#if defined(LIGHT_ANISOTROPY_USED)
+#if defined(DEFERRED_SHADING_PASS)
+			half D;
+			half G;
+			if ((lighting_flags & DEFERRED_FLAG_ANISOTROPY) != 0u) {
+				half aspect = sqrt(half(1.0) - anisotropy * half(0.9));
+				half ax = alpha_ggx / aspect;
+				half ay = alpha_ggx * aspect;
+				half XdotH = dot(T, H);
+				half YdotH = dot(B, H);
+				D = D_GGX_anisotropic(cNdotH, ax, ay, XdotH, YdotH);
+				G = V_GGX_anisotropic(ax, ay, dot(T, V), dot(T, L), dot(B, V), dot(B, L), cNdotV, cNdotL);
+			} else {
+				D = D_GGX(cNdotH, alpha_ggx, N, H);
+				G = V_GGX(cNdotL, cNdotV, alpha_ggx);
+			}
+#elif defined(LIGHT_ANISOTROPY_USED)
 			half aspect = sqrt(half(1.0) - anisotropy * half(0.9));
 			half ax = alpha_ggx / aspect;
 			half ay = alpha_ggx * aspect;
@@ -183,6 +242,7 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, hvec3 light_color, bool is_directi
 			hvec3 F = f0 + (f90 - f0) * cLdotH5;
 			hvec3 specular_brdf_NL = energy_compensation * cNdotL * D * F * G;
 			specular_light += specular_brdf_NL * light_color * attenuation * cc_attenuation * specular_amount;
+			}
 #endif
 		}
 
@@ -307,7 +367,7 @@ half get_omni_attenuation(float distance, float inv_range, float decay) {
 
 void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec3 f0, half roughness, half metallic, float taa_frame_count, hvec3 albedo, inout half alpha, hvec3 energy_compensation,
 #ifdef DEFERRED_SHADING_PASS
-		vec4 frag_coord,
+		vec4 frag_coord, uint lighting_flags,
 #endif
 #ifdef LIGHT_BACKLIGHT_USED
 		hvec3 backlight,
@@ -331,7 +391,11 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Omni light shadow.
-	if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
+	if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001
+#ifdef DEFERRED_SHADING_PASS
+			&& (lighting_flags & DEFERRED_FLAG_SHADOWS_DISABLED) == 0u
+#endif
+	) {
 		// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 uv_rect = omni_lights.data[idx].atlas_rect;
@@ -374,6 +438,9 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec
 
 	vec3 light_rel_vec_norm = light_rel_vec / light_length;
 	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, hvec3(color), false, omni_attenuation * shadow, f0, roughness, metallic, half(omni_lights.data[idx].specular_amount), albedo, alpha, energy_compensation,
+#ifdef DEFERRED_SHADING_PASS
+			lighting_flags,
+#endif
 #ifdef LIGHT_BACKLIGHT_USED
 			backlight,
 #endif
@@ -392,7 +459,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec
 
 void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec3 f0, half roughness, half metallic, float taa_frame_count, hvec3 albedo, inout half alpha, hvec3 energy_compensation,
 #ifdef DEFERRED_SHADING_PASS
-		vec4 frag_coord,
+		vec4 frag_coord, uint lighting_flags,
 #endif
 #ifdef LIGHT_BACKLIGHT_USED
 		hvec3 backlight,
@@ -425,7 +492,11 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Spot light shadow.
-	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
+	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001
+#ifdef DEFERRED_SHADING_PASS
+			&& (lighting_flags & DEFERRED_FLAG_SHADOWS_DISABLED) == 0u
+#endif
+	) {
 		vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));
 
 		//there is a shadowmap
@@ -449,6 +520,9 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, hvec
 	vec3 color = spot_lights.data[idx].color;
 
 	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, hvec3(color), false, spot_attenuation * shadow, f0, roughness, metallic, half(spot_lights.data[idx].specular_amount), albedo, alpha, energy_compensation,
+#ifdef DEFERRED_SHADING_PASS
+			lighting_flags,
+#endif
 #ifdef LIGHT_BACKLIGHT_USED
 			backlight,
 #endif

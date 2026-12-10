@@ -4,11 +4,47 @@
 
 #VERSION_DEFINES
 
-// Deferred shading pass: dispatched once per material slot (indirect, args from the sort pass), one thread per
-// pixel of the slot's range in the pixel list.
+// Deferred shading, two passes built from this file (see DeferredShader):
+// - DEFERRED_PASS_TEXTURING: dispatched once per material slot (indirect, args from the sort pass), one thread per
+//   pixel of the slot's range in the pixel list. Runs the material (vertex() on the 3 corners, interpolation,
+//   fragment()) and writes the G-buffer, plus the colour the lighting adds onto into color_output.
+// - DEFERRED_PASS_LIGHTING: material independent, one thread per pixel over the whole screen. Lights the pixels
+//   flagged as shaded in the G-buffer and adds the result onto color_output.
+//
+// The G-buffer is the only contract between the two passes (screen space effects will run in between):
+//   albedo   (29, rgba16f):     rgb = albedo, a = 1.0 shaded / 0.0 unshaded or empty (not read by the lighting pass).
+//   normal   (30, rgba8):       rgb = encode24(view space shading normal) * 0.5 + 0.5, a = ao_light_affect (before SSAO).
+//   orm      (31, rgba8):       ao (material AO, before SSAO), roughness, metallic, specular.
+//   extended (32, rgba32ui):    rare per-material lighting params, bit packed, written and read only for the pixels whose
+//                               flags have one of DEFERRED_FLAG_EXTENDED_MASK (never cleared), see
+//                               deferred_extended_params_store() / deferred_extended_params_load():
+//                                 .x: rim, rim_tint, clearcoat, clearcoat_roughness (unorm8 each, low to high byte)
+//                                 .y: backlight rgb (unorm8 each), anisotropy (snorm8, high byte)
+//                                 .z: tangent (octahedral 2x unorm10), bent normal oct.x (unorm10), 2 bits free
+//                                 .w: binormal (octahedral 2x unorm10), bent normal oct.y (unorm10), 2 bits free
+//                               (tangent/binormal: view space anisotropy frame, bent normal: view space)
+//   flags    (33, r32ui):       DEFERRED_FLAG_* word, 0 = not written (empty).
+//   depth    (34, depth buffer of the visibility pass): the lighting pass reconstructs the view space position from it
+//                               (and the geometric normal for DEFERRED_FLAG_NORMAL_MAP pixels).
+//   color_output (28):          unshaded: final colour; shaded: emission (exposure normalized) and the final alpha.
+// Empty pixels: flags 0, the rest as cleared (all zero), color_output is not touched for them.
+//
+// Flag word (one channel so that a later classification pass can bin pixels by it):
+//   bit 0      SHADED                     lit by the lighting pass
+//   bit 1      UNSHADED                   color_output already holds the final colour
+//   bits 2-3   DIFFUSE_*                  diffuse render mode (lambert, lambert_wrap, burley, toon)
+//   bits 4-5   SPECULAR_*                 specular render mode (schlick_ggx, toon, disabled)
+//   bit 6      SHADOWS_DISABLED           render modes
+//   bit 7      AMBIENT_LIGHT_DISABLED
+//   bit 8      SPECULAR_OCCLUSION_DISABLED
+//   bit 9      NORMAL_MAP                 shading normal != geometric normal (geometric normal reconstructed from depth)
+//   bits 10-14 RIM, CLEARCOAT, ANISOTROPY, BACKLIGHT, BENT_NORMAL: the material uses them, their params are in extended
+//   bits 15-31 free (0)
 
+#if defined(DEFERRED_PASS_TEXTURING)
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#endif
 
 #define DEFERRED_SHADING_PASS
 
@@ -16,11 +52,44 @@
 #include "deferred_records_inc.glsl"
 #include "scene_vs_deferred_clustered_inc.glsl"
 
+#define DEFERRED_FLAG_SHADED (1u << 0)
+#define DEFERRED_FLAG_UNSHADED (1u << 1)
+#define DEFERRED_FLAG_DIFFUSE_MASK (3u << 2)
+#define DEFERRED_FLAG_DIFFUSE_LAMBERT (0u << 2)
+#define DEFERRED_FLAG_DIFFUSE_LAMBERT_WRAP (1u << 2)
+#define DEFERRED_FLAG_DIFFUSE_BURLEY (2u << 2)
+#define DEFERRED_FLAG_DIFFUSE_TOON (3u << 2)
+#define DEFERRED_FLAG_SPECULAR_MASK (3u << 4)
+#define DEFERRED_FLAG_SPECULAR_SCHLICK_GGX (0u << 4)
+#define DEFERRED_FLAG_SPECULAR_TOON (1u << 4)
+#define DEFERRED_FLAG_SPECULAR_DISABLED (2u << 4)
+#define DEFERRED_FLAG_SHADOWS_DISABLED (1u << 6)
+#define DEFERRED_FLAG_AMBIENT_LIGHT_DISABLED (1u << 7)
+#define DEFERRED_FLAG_SPECULAR_OCCLUSION_DISABLED (1u << 8)
+#define DEFERRED_FLAG_NORMAL_MAP (1u << 9)
+#define DEFERRED_FLAG_RIM (1u << 10)
+#define DEFERRED_FLAG_CLEARCOAT (1u << 11)
+#define DEFERRED_FLAG_ANISOTROPY (1u << 12)
+#define DEFERRED_FLAG_BACKLIGHT (1u << 13)
+#define DEFERRED_FLAG_BENT_NORMAL (1u << 14)
+#define DEFERRED_FLAG_EXTENDED_MASK (DEFERRED_FLAG_RIM | DEFERRED_FLAG_CLEARCOAT | DEFERRED_FLAG_ANISOTROPY | DEFERRED_FLAG_BACKLIGHT | DEFERRED_FLAG_BENT_NORMAL)
+
+#if defined(DEFERRED_PASS_LIGHTING)
+
+// Compiled for every lighting model and feature, picked per pixel by the flags (see light_compute()).
 #if !defined(SPECULAR_DISABLED) && !defined(SPECULAR_SCHLICK_GGX) && !defined(SPECULAR_TOON)
 #define SPECULAR_SCHLICK_GGX
 #endif
+#define LIGHT_RIM_USED
+#define LIGHT_CLEARCOAT_USED
+#define LIGHT_ANISOTROPY_USED
+#define LIGHT_BACKLIGHT_USED
 
 #include "scene_vs_deferred_clustered_lights_inc.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#else // DEFERRED_PASS_TEXTURING
 
 // Same as the forward stages, the generated user code references them (OUTPUT_IS_SRGB, IS_MULTIVIEW, CLIP_SPACE_FAR).
 #define SHADER_IS_SRGB false
@@ -43,10 +112,13 @@ layout(push_constant, std430) uniform Params {
 }
 params;
 
+#endif
+
 /* Set 1 (render pass), deferred-only bindings, see RenderVsDeferredClustered::_setup_deferred_shading_uniform_set() */
 
 layout(set = 1, binding = 22) uniform utexture2D visibility_buffer;
 
+#if defined(DEFERRED_PASS_TEXTURING)
 layout(set = 1, binding = 23, std430) restrict readonly buffer SlotCounts {
 	uint data[];
 }
@@ -61,22 +133,63 @@ layout(set = 1, binding = 25, std430) restrict readonly buffer PixelList {
 	uvec2 data[];
 }
 pixel_list;
+#endif
 
 layout(set = 1, binding = 26, std430) restrict readonly buffer DrawRecords {
 	DrawRecord data[];
 }
 draw_records;
 
+#if defined(DEFERRED_PASS_TEXTURING)
 layout(set = 1, binding = 27, std430) restrict readonly buffer GeometryRecords {
 	GeometryRecord data[];
 }
 geometry_records;
+#endif
 
 layout(rgba16f, set = 1, binding = 28) uniform image2D color_output;
+
+#if defined(DEFERRED_PASS_TEXTURING)
 layout(rgba16f, set = 1, binding = 29) uniform restrict writeonly image2D albedo_output;
 layout(rgba8, set = 1, binding = 30) uniform restrict writeonly image2D normal_output;
 layout(rgba8, set = 1, binding = 31) uniform restrict writeonly image2D orm_output;
-layout(rgba16f, set = 1, binding = 32) uniform restrict writeonly image2D position_output;
+layout(rgba32ui, set = 1, binding = 32) uniform restrict writeonly uimage2D extended_output;
+layout(r32ui, set = 1, binding = 33) uniform restrict writeonly uimage2D flags_output;
+#else
+layout(rgba16f, set = 1, binding = 29) uniform restrict readonly image2D albedo_gbuffer;
+layout(rgba8, set = 1, binding = 30) uniform restrict readonly image2D normal_gbuffer;
+layout(rgba8, set = 1, binding = 31) uniform restrict readonly image2D orm_gbuffer;
+layout(rgba32ui, set = 1, binding = 32) uniform restrict readonly uimage2D extended_gbuffer;
+layout(r32ui, set = 1, binding = 33) uniform restrict readonly uimage2D flags_gbuffer;
+layout(set = 1, binding = 34) uniform texture2D depth_gbuffer;
+#endif
+
+// Rare per-material lighting params
+struct DeferredExtendedParams {
+	float rim;
+	float rim_tint;
+	float clearcoat;
+	float clearcoat_roughness;
+	float anisotropy;
+	vec3 tangent;
+	vec3 binormal;
+	vec3 backlight;
+	vec3 bent_normal;
+};
+
+// Octahedral 2x unorm10 (direction only).
+uint deferred_pack_oct10(vec3 p_v) {
+	uvec2 q = uvec2(round(vec3_to_oct(dot(p_v, p_v) > 0.0 ? p_v : vec3(0.0, 0.0, 1.0)) * 1023.0));
+	return q.x | (q.y << 10u);
+}
+
+vec3 deferred_unpack_oct10(uint p_x, uint p_y) {
+	return oct_to_vec3(vec2(p_x & 0x3FFu, p_y & 0x3FFu) / 1023.0 * 2.0 - 1.0);
+}
+
+/////////////////////// TEXTURING (MATERIAL) PASS //////////////////////////////
+
+#if defined(DEFERRED_PASS_TEXTURING)
 
 #ifdef MATERIAL_UNIFORMS_USED
 /* clang-format off */
@@ -376,21 +489,6 @@ vec3 InterpolateWithDeriv(BarycentricDeriv deriv, float v0, float v1, float v2)
   return ret;
 }
 
-void cluster_get_item_range(uint p_offset, out uint item_min, out uint item_max, out uint item_from, out uint item_to) {
-	uint item_min_max = cluster_buffer.data[p_offset];
-	item_min = item_min_max & 0xFFFFu;
-	item_max = item_min_max >> 16;
-
-	item_from = item_min >> 5;
-	item_to = (item_max == 0) ? 0 : ((item_max - 1) >> 5) + 1; //side effect of how it is stored, as item_max 0 means no elements
-}
-
-uint cluster_get_range_clip_mask(uint i, uint z_min, uint z_max) {
-	int local_min = clamp(int(z_min) - int(i) * 32, 0, 31);
-	int mask_width = min(int(z_max) - int(z_min), 32 - local_min);
-	return bitfieldInsert(uint(0), uint(0xFFFFFFFF), local_min, mask_width);
-}
-
 vec3 encode24(vec3 v) {
 	// Unsigned normal (handles most symmetry)
 	vec3 vNormalUns = abs(v);
@@ -408,6 +506,17 @@ vec3 encode24(vec3 v) {
 	// scale the normal to get the best fit
 	result *= fFittingScale;
 	return result;
+}
+
+// Packs the extended G-buffer
+void deferred_extended_params_store(ivec2 p_pixel, DeferredExtendedParams p_params) {
+	uint bent_normal = deferred_pack_oct10(p_params.bent_normal);
+	uvec4 packed;
+	packed.x = packUnorm4x8(vec4(p_params.rim, p_params.rim_tint, p_params.clearcoat, p_params.clearcoat_roughness));
+	packed.y = (packUnorm4x8(vec4(p_params.backlight, 0.0)) & 0xFFFFFFu) | (packSnorm4x8(vec4(p_params.anisotropy)) << 24u);
+	packed.z = deferred_pack_oct10(p_params.tangent) | ((bent_normal & 0x3FFu) << 20u);
+	packed.w = deferred_pack_oct10(p_params.binormal) | ((bent_normal >> 10u) << 20u);
+	imageStore(extended_output, p_pixel, packed);
 }
 
 void main() {
@@ -798,8 +907,6 @@ void main() {
 
 	//FRAGMENT SHADER RUN
 	{
-		vec4 frag_color;
-
 		{
 			uint instance_index = instance_slot;
 
@@ -912,8 +1019,6 @@ void main() {
 			vec3 normal = normal_highp;
 		#endif
 
-			vec3 view = view_highp;
-
 		#ifdef NORMAL_USED
 			vec3 geo_normal = normalize(normal);
 		#endif // NORMAL_USED
@@ -962,13 +1067,6 @@ void main() {
 
 		#endif
 
-			uvec2 cluster_pos = pixel >> implementation_data.cluster_shift;
-			uint cluster_offset = (implementation_data.cluster_width * cluster_pos.y + cluster_pos.x) * (implementation_data.max_cluster_element_count_div_32 + 32);
-
-			uint cluster_z = uint(clamp((-vertex.z / scene_data.z_far) * 32.0, 0.0, 31.0));
-
-			/////////////////////// LIGHTING //////////////////////////////
-
 		#ifdef NORMAL_USED
 			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER)) {
 				// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
@@ -987,229 +1085,463 @@ void main() {
 			// 	}
 			}
 		#endif
-			//apply energy conservation
 
-			vec3 direct_specular_light = vec3(0.0, 0.0, 0.0);
-			vec3 indirect_specular_light = vec3(0.0, 0.0, 0.0);
-			vec3 diffuse_light = vec3(0.0, 0.0, 0.0);
-			vec3 ambient_light = vec3(0.0, 0.0, 0.0);
 		#ifndef MODE_UNSHADED
 			emission *= scene_data.emissive_exposure_normalization;
 		#endif
 
-			/////////////////////// AMBIENT / ENVIRONMENT (sky radiance) //////////////////////////////
+			alpha *= scene_data.pass_alpha_multiplier;
 
-		#ifndef MODE_UNSHADED
+		#ifdef USE_SHADOW_TO_OPACITY
+			// TODO: currently unsupported: shadow_to_opacity needs the light attenuation and the ambient light (lighting pass)
+			// and its alpha scissor needs the material's threshold there, the G-buffer has no room for them.
+		#endif // USE_SHADOW_TO_OPACITY
 
-		#ifndef AMBIENT_LIGHT_DISABLED
-		// Use bent normal for indirect lighting where possible
-		#ifdef BENT_NORMAL_MAP_USED
-			vec3 indirect_normal = bent_normal_vector;
+		#ifdef MODE_UNSHADED
+			uint lighting_flags = DEFERRED_FLAG_UNSHADED;
 		#else
-			vec3 indirect_normal = normal;
+			uint lighting_flags = DEFERRED_FLAG_SHADED;
+		#if defined(DIFFUSE_LAMBERT_WRAP)
+			lighting_flags |= DEFERRED_FLAG_DIFFUSE_LAMBERT_WRAP;
+		#elif defined(DIFFUSE_TOON)
+			lighting_flags |= DEFERRED_FLAG_DIFFUSE_TOON;
+		#elif defined(DIFFUSE_BURLEY)
+			lighting_flags |= DEFERRED_FLAG_DIFFUSE_BURLEY;
 		#endif
-
-			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP)) {
+		#if defined(SPECULAR_TOON)
+			lighting_flags |= DEFERRED_FLAG_SPECULAR_TOON;
+		#elif defined(SPECULAR_DISABLED)
+			lighting_flags |= DEFERRED_FLAG_SPECULAR_DISABLED;
+		#endif
+		#ifdef SHADOWS_DISABLED
+			lighting_flags |= DEFERRED_FLAG_SHADOWS_DISABLED;
+		#endif
+		#ifdef AMBIENT_LIGHT_DISABLED
+			lighting_flags |= DEFERRED_FLAG_AMBIENT_LIGHT_DISABLED;
+		#endif
+		#ifdef SPECULAR_OCCLUSION_DISABLED
+			lighting_flags |= DEFERRED_FLAG_SPECULAR_OCCLUSION_DISABLED;
+		#endif
+		#ifdef NORMAL_MAP_USED
+			lighting_flags |= DEFERRED_FLAG_NORMAL_MAP;
+		#endif
+		#ifdef LIGHT_RIM_USED
+			lighting_flags |= DEFERRED_FLAG_RIM;
+		#endif
+		#ifdef LIGHT_CLEARCOAT_USED
+			lighting_flags |= DEFERRED_FLAG_CLEARCOAT;
+		#endif
 		#ifdef LIGHT_ANISOTROPY_USED
+			lighting_flags |= DEFERRED_FLAG_ANISOTROPY;
+		#endif
+		#ifdef LIGHT_BACKLIGHT_USED
+			lighting_flags |= DEFERRED_FLAG_BACKLIGHT;
+		#endif
+		#ifdef BENT_NORMAL_MAP_USED
+			lighting_flags |= DEFERRED_FLAG_BENT_NORMAL;
+		#endif
+		#endif // MODE_UNSHADED
+
+		//TODO: when shading correctness is validated, consider compressing the written G-buffer
+		#ifdef MODE_UNSHADED
+			imageStore(color_output, ivec2(pixel), vec4(albedo, alpha));
+			imageStore(albedo_output, ivec2(pixel), vec4(0.0)); // use albedo_out.w to test for unshaded.  #106230
+			imageStore(orm_output, ivec2(pixel), vec4(0.0, 0.0, 0.0, 0.0));
+			imageStore(normal_output, ivec2(pixel), vec4(encode24(normal) * 0.5 + 0.5, 0.0));
+		#else // MODE_UNSHADED
+			imageStore(color_output, ivec2(pixel), vec4(emission, alpha)); // The lighting pass adds onto it.
+			imageStore(albedo_output, ivec2(pixel), vec4(albedo, 1.0));
+			imageStore(orm_output, ivec2(pixel), vec4(ao, roughness, metallic, specular));
+			imageStore(normal_output, ivec2(pixel), vec4(encode24(normal) * 0.5 + 0.5, ao_light_affect));
+
+		#if defined(LIGHT_RIM_USED) || defined(LIGHT_CLEARCOAT_USED) || defined(LIGHT_ANISOTROPY_USED) || defined(LIGHT_BACKLIGHT_USED) || defined(BENT_NORMAL_MAP_USED)
+			DeferredExtendedParams extended;
+			extended.rim = rim;
+			extended.rim_tint = rim_tint;
+			extended.clearcoat = clearcoat;
+			extended.clearcoat_roughness = clearcoat_roughness;
+			extended.anisotropy = anisotropy;
+			extended.tangent = tangent;
+			extended.binormal = binormal;
+			extended.backlight = backlight;
+		#ifdef BENT_NORMAL_MAP_USED
+			extended.bent_normal = bent_normal_vector;
+		#else
+			extended.bent_normal = normal;
+		#endif
+			deferred_extended_params_store(ivec2(pixel), extended);
+		#endif
+		#endif //MODE_UNSHADED
+
+			imageStore(flags_output, ivec2(pixel), uvec4(lighting_flags));
+		}
+	}
+}
+
+#endif // DEFERRED_PASS_TEXTURING
+
+/////////////////////// LIGHTING PASS //////////////////////////////
+
+#if defined(DEFERRED_PASS_LIGHTING)
+
+void cluster_get_item_range(uint p_offset, out uint item_min, out uint item_max, out uint item_from, out uint item_to) {
+	uint item_min_max = cluster_buffer.data[p_offset];
+	item_min = item_min_max & 0xFFFFu;
+	item_max = item_min_max >> 16;
+
+	item_from = item_min >> 5;
+	item_to = (item_max == 0) ? 0 : ((item_max - 1) >> 5) + 1; //side effect of how it is stored, as item_max 0 means no elements
+}
+
+uint cluster_get_range_clip_mask(uint i, uint z_min, uint z_max) {
+	int local_min = clamp(int(z_min) - int(i) * 32, 0, 31);
+	int mask_width = min(int(z_max) - int(z_min), 32 - local_min);
+	return bitfieldInsert(uint(0), uint(0xFFFFFFFF), local_min, mask_width);
+}
+
+// The only access to the extended G-buffer, the counterpart of deferred_extended_params_store().
+DeferredExtendedParams deferred_extended_params_load(ivec2 p_pixel, uint p_flags) {
+	DeferredExtendedParams params;
+	params.rim = 0.0;
+	params.rim_tint = 0.0;
+	params.clearcoat = 0.0;
+	params.clearcoat_roughness = 0.0;
+	params.anisotropy = 0.0;
+	params.tangent = vec3(1.0, 0.0, 0.0);
+	params.binormal = vec3(0.0, 1.0, 0.0);
+	params.backlight = vec3(0.0);
+	params.bent_normal = vec3(0.0, 0.0, 1.0);
+	if ((p_flags & DEFERRED_FLAG_EXTENDED_MASK) == 0u) {
+		return params;
+	}
+
+	uvec4 packed = imageLoad(extended_gbuffer, p_pixel);
+	vec4 rim_clearcoat = unpackUnorm4x8(packed.x);
+	params.rim = rim_clearcoat.x;
+	params.rim_tint = rim_clearcoat.y;
+	params.clearcoat = rim_clearcoat.z;
+	params.clearcoat_roughness = rim_clearcoat.w;
+	params.backlight = unpackUnorm4x8(packed.y).rgb;
+	params.anisotropy = unpackSnorm4x8(packed.y >> 24u).x;
+	params.tangent = deferred_unpack_oct10(packed.z, packed.z >> 10u);
+	params.binormal = deferred_unpack_oct10(packed.w, packed.w >> 10u);
+	params.bent_normal = deferred_unpack_oct10(packed.z >> 20u, packed.w >> 20u);
+	return params;
+}
+
+float deferred_depth(ivec2 p_pixel) {
+	return texelFetch(sampler2D(depth_gbuffer, SAMPLER_NEAREST_CLAMP), p_pixel, 0).r;
+}
+
+// View space position from the depth of the visibility pass (reverse Z, the projection of the vertex stage).
+vec3 deferred_view_position(ivec2 p_pixel, float p_depth) {
+	vec2 ndc = (vec2(p_pixel) + 0.5) * scene_data_block.data.screen_pixel_size * 2.0 - 1.0;
+	vec4 position = scene_data_block.data.inv_projection_matrix * vec4(ndc, p_depth, 1.0);
+	return position.xyz / position.w;
+}
+
+// Geometric (face) normal from the depth buffer, view space.
+// Per screen axis, the side whose depth extrapolated from its two pixels is closest to the centre depth is taken
+// (on a plane the device depth is linear in screen space), see https://atyuwen.github.io/posts/normal-reconstruction/.
+// Where the second pixel is unusable (screen border, empty) the side's 1 pixel delta is compared instead
+// (https://wickedengine.net/2019/09/22/improved-normal-reconstruction-from-depth/), p_fallback if no side is usable.
+//TODO: consider precomputing with group shared memory
+vec3 deferred_geometric_normal(ivec2 p_pixel, float p_depth, vec3 p_vertex, vec3 p_fallback) {
+	ivec2 size = textureSize(sampler2D(depth_gbuffer, SAMPLER_NEAREST_CLAMP), 0);
+	vec3 derivatives[2];
+	for (int axis = 0; axis < 2; axis++) {
+		ivec2 offset = axis == 0 ? ivec2(1, 0) : ivec2(0, 1);
+		float best_error = 1e30;
+		float best_depth = 0.0;
+		int best_side = 0;
+		for (int side = -1; side <= 1; side += 2) {
+			ivec2 p1 = p_pixel + offset * side;
+			ivec2 p2 = p1 + offset * side;
+			if (any(lessThan(p1, ivec2(0))) || any(greaterThanEqual(p1, size))) {
+				continue;
+			}
+			float d1 = deferred_depth(p1);
+			if (d1 == 0.0) {
+				continue; // Empty (far plane, reverse Z).
+			}
+			float error = abs(d1 - p_depth);
+			if (all(greaterThanEqual(p2, ivec2(0))) && all(lessThan(p2, size))) {
+				float d2 = deferred_depth(p2);
+				if (d2 != 0.0) {
+					error = abs(2.0 * d1 - d2 - p_depth);
+				}
+			}
+			if (error < best_error) {
+				best_error = error;
+				best_depth = d1;
+				best_side = side;
+			}
+		}
+		if (best_side == 0) {
+			return p_fallback;
+		}
+		derivatives[axis] = (deferred_view_position(p_pixel + offset * best_side, best_depth) - p_vertex) * float(best_side);
+	}
+	vec3 n = cross(derivatives[0], derivatives[1]);
+	float n_length = length(n);
+	if (!(n_length > 0.0)) {
+		return p_fallback;
+	}
+	n /= n_length;
+	return dot(n, p_vertex) > 0.0 ? -n : n;
+}
+
+void main() {
+	uvec2 pixel = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(pixel, uvec2(imageSize(flags_gbuffer))))) {
+		return;
+	}
+
+	uint lighting_flags = imageLoad(flags_gbuffer, ivec2(pixel)).r;
+	if ((lighting_flags & DEFERRED_FLAG_SHADED) == 0u) {
+		return; // Empty or unshaded: color_output already holds the final colour.
+	}
+	vec4 albedo_sample = imageLoad(albedo_gbuffer, ivec2(pixel));
+	vec4 normal_sample = imageLoad(normal_gbuffer, ivec2(pixel));
+	vec4 orm_sample = imageLoad(orm_gbuffer, ivec2(pixel));
+	vec4 base_color = imageLoad(color_output, ivec2(pixel)); // Emission and alpha, written by the texturing pass.
+	float depth = deferred_depth(ivec2(pixel));
+
+	SceneData scene_data = scene_data_block.data;
+
+	vec3 vertex = deferred_view_position(ivec2(pixel), depth);
+	vec3 view = -normalize(vertex);
+	vec3 normal = normalize(normal_sample.xyz * 2.0 - 1.0);
+	// Same as the shading normal unless the material uses a normal map.
+	vec3 geo_normal = (lighting_flags & DEFERRED_FLAG_NORMAL_MAP) != 0u ? deferred_geometric_normal(ivec2(pixel), depth, vertex, normal) : normal;
+	vec3 albedo = albedo_sample.rgb;
+	float alpha = base_color.a;
+	float ao = orm_sample.r;
+	float roughness = orm_sample.g;
+	float metallic = orm_sample.b;
+	float specular = orm_sample.a;
+	float ao_light_affect = normal_sample.a;
+	vec3 energy_compensation = vec3(1.0);
+
+	DeferredExtendedParams extended = deferred_extended_params_load(ivec2(pixel), lighting_flags);
+	float rim = extended.rim;
+	float rim_tint = extended.rim_tint;
+	float clearcoat = extended.clearcoat;
+	float clearcoat_roughness = extended.clearcoat_roughness;
+	float anisotropy = extended.anisotropy;
+	vec3 tangent = extended.tangent;
+	vec3 binormal = extended.binormal;
+	vec3 backlight = extended.backlight;
+	vec3 bent_normal_vector = extended.bent_normal;
+
+	vec4 frag_coord = vec4(vec2(pixel) + 0.5, 0.0, 0.0); // Only .xy is used (shadow filter noise).
+	vec2 screen_uv = frag_coord.xy * scene_data.screen_pixel_size;
+
+	// Light cull masks need the pixel's instance -> taken from the visibility buffer.
+	uvec2 payload = texelFetch(usampler2D(visibility_buffer, SAMPLER_NEAREST_CLAMP), ivec2(pixel), 0).xy;
+	uint group = payload.y >> 16u;
+	uint instance_index = (draw_records.data[group].flags & DRAW_FLAG_MULTIMESH) != 0u ? group : group + (payload.y & 0xFFFFu);
+
+	uvec2 cluster_pos = pixel >> implementation_data.cluster_shift;
+	uint cluster_offset = (implementation_data.cluster_width * cluster_pos.y + cluster_pos.x) * (implementation_data.max_cluster_element_count_div_32 + 32);
+
+	uint cluster_z = uint(clamp((-vertex.z / scene_data.z_far) * 32.0, 0.0, 31.0));
+
+	/////////////////////// LIGHTING //////////////////////////////
+	//apply energy conservation
+
+	vec3 direct_specular_light = vec3(0.0, 0.0, 0.0);
+	vec3 indirect_specular_light = vec3(0.0, 0.0, 0.0);
+	vec3 diffuse_light = vec3(0.0, 0.0, 0.0);
+	vec3 ambient_light = vec3(0.0, 0.0, 0.0);
+
+	/////////////////////// AMBIENT / ENVIRONMENT (sky radiance) //////////////////////////////
+
+	vec3 cc_specular_light = vec3(0.0);
+
+	if ((lighting_flags & DEFERRED_FLAG_AMBIENT_LIGHT_DISABLED) == 0u) {
+		// Use bent normal for indirect lighting where possible
+		vec3 indirect_normal = (lighting_flags & DEFERRED_FLAG_BENT_NORMAL) != 0u ? bent_normal_vector : normal;
+
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP)) {
+			vec3 ref_vec;
+			if ((lighting_flags & DEFERRED_FLAG_ANISOTROPY) != 0u) {
 				// https://google.github.io/filament/Filament.html#lighting/imagebasedlights/anisotropy
 				vec3 anisotropic_direction = anisotropy >= 0.0 ? binormal : tangent;
 				vec3 anisotropic_tangent = cross(anisotropic_direction, view);
 				vec3 anisotropic_normal = cross(anisotropic_tangent, anisotropic_direction);
 				vec3 bent_normal = normalize(mix(normal, anisotropic_normal, abs(anisotropy) * clamp(5.0 * roughness, 0.0, 1.0)));
-				vec3 ref_vec = reflect(-view, bent_normal);
+				ref_vec = reflect(-view, bent_normal);
 				ref_vec = mix(ref_vec, bent_normal, roughness * roughness);
-		#else
-				vec3 ref_vec = reflect(-view, normal);
+			} else {
+				ref_vec = reflect(-view, normal);
 				ref_vec = mix(ref_vec, normal, roughness * roughness);
-		#endif
-
-				float horizon = min(1.0 + dot(ref_vec, normal), 1.0);
-				ref_vec = scene_data.radiance_inverse_xform * ref_vec;
-
-		#ifdef USE_RADIANCE_OCTMAP_ARRAY
-
-				float roughness_lod, blend;
-
-				blend = modf(sqrt(roughness) * MAX_ROUGHNESS_LOD, roughness_lod);
-
-				// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
-				// float ref_lod = vec3_to_oct_lod(dFdx(ref_vec), dFdy(ref_vec), scene_data_block.data.radiance_pixel_size);
-				float ref_lod = 0.0;
-				vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				vec3 indirect_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod), ref_lod).rgb;
-				vec3 indirect_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod + 1), ref_lod).rgb;
-				indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
-
-		#else
-				float roughness_lod = sqrt(roughness) * MAX_ROUGHNESS_LOD;
-				vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				indirect_specular_light = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, roughness_lod).rgb;
-
-		#endif //USE_RADIANCE_OCTMAP_ARRAY
-				indirect_specular_light *= scene_data.IBL_exposure_normalization;
-				indirect_specular_light *= horizon * horizon;
-				indirect_specular_light *= scene_data.ambient_light_color_energy.a;
 			}
 
-			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
-				ambient_light = scene_data.ambient_light_color_energy.rgb;
+			float horizon = min(1.0 + dot(ref_vec, normal), 1.0);
+			ref_vec = scene_data.radiance_inverse_xform * ref_vec;
 
-				if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP)) {
-					vec3 ambient_dir = scene_data.radiance_inverse_xform * indirect_normal;
-		#ifdef USE_RADIANCE_OCTMAP_ARRAY
-						// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
-						// float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
-						float ambient_lod = 0.0;
-						vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-						vec3 cubemap_ambient = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ambient_uv, MAX_ROUGHNESS_LOD), ambient_lod).rgb;
-		#else
-					float roughness_lod = MAX_ROUGHNESS_LOD;
+	#ifdef USE_RADIANCE_OCTMAP_ARRAY
+
+			float roughness_lod, blend;
+
+			blend = modf(sqrt(roughness) * MAX_ROUGHNESS_LOD, roughness_lod);
+
+			// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
+			// float ref_lod = vec3_to_oct_lod(dFdx(ref_vec), dFdy(ref_vec), scene_data_block.data.radiance_pixel_size);
+			float ref_lod = 0.0;
+			vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+			vec3 indirect_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod), ref_lod).rgb;
+			vec3 indirect_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod + 1), ref_lod).rgb;
+			indirect_specular_light = mix(indirect_sample_a, indirect_sample_b, blend);
+
+	#else
+			float roughness_lod = sqrt(roughness) * MAX_ROUGHNESS_LOD;
+			vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+			indirect_specular_light = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, roughness_lod).rgb;
+
+	#endif //USE_RADIANCE_OCTMAP_ARRAY
+			indirect_specular_light *= scene_data.IBL_exposure_normalization;
+			indirect_specular_light *= horizon * horizon;
+			indirect_specular_light *= scene_data.ambient_light_color_energy.a;
+		}
+
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+			ambient_light = scene_data.ambient_light_color_energy.rgb;
+
+			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP)) {
+				vec3 ambient_dir = scene_data.radiance_inverse_xform * indirect_normal;
+	#ifdef USE_RADIANCE_OCTMAP_ARRAY
+					// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
+					// float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
+					float ambient_lod = 0.0;
 					vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-					vec3 cubemap_ambient = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ambient_uv, roughness_lod).rgb;
-		#endif //USE_RADIANCE_OCTMAP_ARRAY
-					cubemap_ambient *= scene_data.IBL_exposure_normalization;
-					ambient_light = mix(ambient_light, cubemap_ambient * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
-				}
+					vec3 cubemap_ambient = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ambient_uv, MAX_ROUGHNESS_LOD), ambient_lod).rgb;
+	#else
+				float roughness_lod = MAX_ROUGHNESS_LOD;
+				vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+				vec3 cubemap_ambient = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ambient_uv, roughness_lod).rgb;
+	#endif //USE_RADIANCE_OCTMAP_ARRAY
+				cubemap_ambient *= scene_data.IBL_exposure_normalization;
+				ambient_light = mix(ambient_light, cubemap_ambient * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 			}
+		}
 
-		#ifdef LIGHT_CLEARCOAT_USED
-			vec3 cc_specular_light = vec3(0.0);
-			vec3 cc_ref_vec = vec3(0.0);
+		if ((lighting_flags & DEFERRED_FLAG_CLEARCOAT) != 0u && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP)) {
+			vec3 cc_ref_vec = reflect(-view, geo_normal);
+			cc_ref_vec = mix(cc_ref_vec, geo_normal, mix(0.001, 0.1, clearcoat_roughness));
 
-			if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP)) {
-				cc_ref_vec = reflect(-view, geo_normal);
-				cc_ref_vec = mix(cc_ref_vec, geo_normal, mix(0.001, 0.1, clearcoat_roughness));
+			vec3 cc_radiance_ref_vec = scene_data.radiance_inverse_xform * cc_ref_vec;
+			float roughness_lod = sqrt(mix(0.001, 0.1, clearcoat_roughness)) * MAX_ROUGHNESS_LOD;
+	#ifdef USE_RADIANCE_OCTMAP_ARRAY
 
-				vec3 cc_radiance_ref_vec = scene_data.radiance_inverse_xform * cc_ref_vec;
-				float roughness_lod = sqrt(mix(0.001, 0.1, clearcoat_roughness)) * MAX_ROUGHNESS_LOD;
-		#ifdef USE_RADIANCE_OCTMAP_ARRAY
+			float lod, blend;
+			blend = modf(roughness_lod, lod);
 
-				float lod, blend;
-				blend = modf(roughness_lod, lod);
+			// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
+			// float ref_lod = vec3_to_oct_lod(dFdx(cc_radiance_ref_vec), dFdy(cc_radiance_ref_vec), scene_data_block.data.radiance_pixel_size);
+			float ref_lod = 0.0;
+			vec2 ref_uv = vec3_to_oct_with_border(cc_radiance_ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+			vec3 clearcoat_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod), ref_lod).rgb;
+			vec3 clearcoat_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod + 1), ref_lod).rgb;
+			vec3 clearcoat_light = mix(clearcoat_sample_a, clearcoat_sample_b, blend);
 
-				// TODO: currently unsupported: requires derivatives of (potentially) user-provided data
-				// float ref_lod = vec3_to_oct_lod(dFdx(cc_radiance_ref_vec), dFdy(cc_radiance_ref_vec), scene_data_block.data.radiance_pixel_size);
-				float ref_lod = 0.0;
-				vec2 ref_uv = vec3_to_oct_with_border(cc_radiance_ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				vec3 clearcoat_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod), ref_lod).rgb;
-				vec3 clearcoat_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, lod + 1), ref_lod).rgb;
-				vec3 clearcoat_light = mix(clearcoat_sample_a, clearcoat_sample_b, blend);
+	#else
+			vec2 ref_uv = vec3_to_oct_with_border(cc_radiance_ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+			vec3 clearcoat_light = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, roughness_lod).rgb;
 
-		#else
-				vec2 ref_uv = vec3_to_oct_with_border(cc_radiance_ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
-				vec3 clearcoat_light = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ref_uv, roughness_lod).rgb;
+	#endif //USE_RADIANCE_OCTMAP_ARRAY
+			cc_specular_light += clearcoat_light * scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a;
+		}
 
-		#endif //USE_RADIANCE_OCTMAP_ARRAY
-				cc_specular_light += clearcoat_light * scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a;
-			}
-		#endif // LIGHT_CLEARCOAT_USED
+		// SSAO (computed by a compute pass after the depth pre-pass).
+		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO)) {
+			float ssao = textureLod(sampler2D(ao_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0).r;
+			ao = min(ao, ssao);
+			ao_light_affect = mix(ao_light_affect, max(ao_light_affect, implementation_data.ssao_light_affect), implementation_data.ssao_ao_affect);
+		}
 
-			// SSAO (computed by a compute pass after the depth pre-pass).
-			if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO)) {
-				float ssao = textureLod(sampler2D(ao_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0).r;
-				ao = min(ao, ssao);
-				ao_light_affect = mix(ao_light_affect, max(ao_light_affect, implementation_data.ssao_light_affect), implementation_data.ssao_ao_affect);
-			}
+		//finalize ambient light here
+		{
+			ambient_light *= ao;
+			if ((lighting_flags & DEFERRED_FLAG_SPECULAR_OCCLUSION_DISABLED) == 0u) {
+				if ((lighting_flags & DEFERRED_FLAG_BENT_NORMAL) != 0u) {
+					// Apply cone to cone intersection with cosine weighted assumption:
+					// https://blog.selfshadow.com/publications/s2016-shading-course/activision/s2016_pbs_activision_occlusion.pdf
+					float cos_a_v = sqrt(1.0 - ao);
+					float limited_roughness = max(roughness, 0.01); // Avoid artifacts at really low roughness.
+					float cos_a_s = exp2((-log(10.0) / log(2.0)) * limited_roughness * limited_roughness);
+					float cos_b = dot(bent_normal_vector, reflect(-view, normal));
 
-			//finalize ambient light here
-			{
-				ambient_light *= ao;
-		#ifndef SPECULAR_OCCLUSION_DISABLED
-		#ifdef BENT_NORMAL_MAP_USED
-				// Apply cone to cone intersection with cosine weighted assumption:
-				// https://blog.selfshadow.com/publications/s2016-shading-course/activision/s2016_pbs_activision_occlusion.pdf
-				float cos_a_v = sqrt(1.0 - ao);
-				float limited_roughness = max(roughness, 0.01); // Avoid artifacts at really low roughness.
-				float cos_a_s = exp2((-log(10.0) / log(2.0)) * limited_roughness * limited_roughness);
-				float cos_b = dot(bent_normal_vector, reflect(-view, normal));
+					// Intersection between the spherical caps of the visibility and specular cone.
+					// Based on Christopher Oat and Pedro V. Sander's "Ambient aperture lighting":
+					// https://advances.realtimerendering.com/s2006/Chapter8-Ambient_Aperture_Lighting.pdf
+					float r1 = acos(cos_a_v);
+					float r2 = acos(cos_a_s);
+					float d = acos(cos_b);
+					float area = 0.0;
 
-				// Intersection between the spherical caps of the visibility and specular cone.
-				// Based on Christopher Oat and Pedro V. Sander's "Ambient aperture lighting":
-				// https://advances.realtimerendering.com/s2006/Chapter8-Ambient_Aperture_Lighting.pdf
-				float r1 = acos(cos_a_v);
-				float r2 = acos(cos_a_s);
-				float d = acos(cos_b);
-				float area = 0.0;
+					if (d <= max(r1, r2) - min(r1, r2)) {
+						// One cap is enclosed in the other.
+						area = M_TAU - M_TAU * max(cos_a_v, cos_a_s);
+					} else if (d >= r1 + r2) {
+						// No intersection.
+						area = 0.0;
+					} else {
+						float delta = abs(r1 - r2);
+						float x = 1.0 - clamp((d - delta) / (r1 + r2 - delta), 0.0, 1.0);
+						area = smoothstep(0.0, 1.0, x);
+						area *= M_TAU - M_TAU * max(cos_a_v, cos_a_s);
+					}
 
-				if (d <= max(r1, r2) - min(r1, r2)) {
-					// One cap is enclosed in the other.
-					area = M_TAU - M_TAU * max(cos_a_v, cos_a_s);
-				} else if (d >= r1 + r2) {
-					// No intersection.
-					area = 0.0;
+					float specular_occlusion = area / (M_TAU * (1.0 - cos_a_s));
+					indirect_specular_light *= specular_occlusion;
 				} else {
-					float delta = abs(r1 - r2);
-					float x = 1.0 - clamp((d - delta) / (r1 + r2 - delta), 0.0, 1.0);
-					area = smoothstep(0.0, 1.0, x);
-					area *= M_TAU - M_TAU * max(cos_a_v, cos_a_s);
+					float specular_occlusion = (ambient_light.r * 0.3 + ambient_light.g * 0.59 + ambient_light.b * 0.11) * 2.0; // Luminance of ambient light.
+					specular_occlusion = min(specular_occlusion * 4.0, 1.0); // This multiplication preserves speculars on bright areas.
+
+					float reflective_f = (1.0 - roughness) * metallic;
+					// 10.0 is a magic number, it gives the intended effect in most scenarios.
+					// Low enough for occlusion, high enough for reaction to lights and shadows.
+					specular_occlusion = max(min(reflective_f * specular_occlusion * 10.0, 1.0), specular_occlusion);
+					indirect_specular_light *= specular_occlusion;
 				}
-
-				float specular_occlusion = area / (M_TAU * (1.0 - cos_a_s));
-				indirect_specular_light *= specular_occlusion;
-		#else // BENT_NORMAL_MAP_USED
-				float specular_occlusion = (ambient_light.r * 0.3 + ambient_light.g * 0.59 + ambient_light.b * 0.11) * 2.0; // Luminance of ambient light.
-				specular_occlusion = min(specular_occlusion * 4.0, 1.0); // This multiplication preserves speculars on bright areas.
-
-				float reflective_f = (1.0 - roughness) * metallic;
-				// 10.0 is a magic number, it gives the intended effect in most scenarios.
-				// Low enough for occlusion, high enough for reaction to lights and shadows.
-				specular_occlusion = max(min(reflective_f * specular_occlusion * 10.0, 1.0), specular_occlusion);
-				indirect_specular_light *= specular_occlusion;
-		#endif // BENT_NORMAL_MAP_USED
-		#endif // SPECULAR_OCCLUSION_DISABLED
-				ambient_light *= albedo.rgb;
 			}
-		#endif // AMBIENT_LIGHT_DISABLED
+			ambient_light *= albedo.rgb;
+		}
+	}
 
-			// convert ao to direct light ao
-			ao = mix(1.0, ao, ao_light_affect);
-
-		//TODO: when shading correctness is validated, consider compressing the written G-buffer 
-		//TODO: consider writing a thinner G-buffer, without material-specific data, and reevaluate it in the lighting instead
-		#ifdef MODE_UNSHADED
-			imageStore(color_output, ivec2(pixel), vec4(albedo, alpha));
-			imageStore(albedo_output, ivec2(pixel), vec4(0.0)); // use albedo_out.w to test for unshaded.  #106230
-			imageStore(orm_output, ivec2(pixel), vec4(0.0, 0.0, 0.0, 0.0));
-			imageStore(normal_output, ivec2(pixel), vec4(encode24(normal) * 0.5 + 0.5, 1.0));
-		#else // MODE_UNSHADED
-			imageStore(color_output, ivec2(pixel), vec4(emission + ambient_light + diffuse_light /*+ specular_light*/, alpha));
-			imageStore(albedo_output, ivec2(pixel), vec4(albedo, 1.0));
-			imageStore(orm_output, ivec2(pixel), vec4(ao, roughness, metallic, specular));
-			imageStore(normal_output, ivec2(pixel), vec4(encode24(normal) * 0.5 + 0.5, 0.0));
-		#endif //MODE_UNSHADED
-
-			imageStore(position_output, ivec2(pixel), vec4(vertex, 0.0));
-
+	// convert ao to direct light ao
+	ao = mix(1.0, ao, ao_light_affect);
 //////////////////////////////////////////////////////////////////////////////////////////////
 
-			//this saves some VGPRs
-			vec3 f0 = F0(metallic, specular, albedo);
+	//this saves some VGPRs
+	vec3 f0 = F0(metallic, specular, albedo);
 
-		#ifdef LIGHT_CLEARCOAT_USED
-			// The base layer's f0 is computed assuming an interface from air to an IOR
-			// of 1.5, but the clear coat layer forms an interface from IOR 1.5 to IOR
-			// 1.5. We recompute f0 by first computing its IOR, then reconverting to f0
-			// by using the correct interface
-			f0 = mix(f0, f0_Clear_Coat_To_Surface(f0), clearcoat);
-		#endif
+	if ((lighting_flags & DEFERRED_FLAG_CLEARCOAT) != 0u) {
+		// The base layer's f0 is computed assuming an interface from air to an IOR
+		// of 1.5, but the clear coat layer forms an interface from IOR 1.5 to IOR
+		// 1.5. We recompute f0 by first computing its IOR, then reconverting to f0
+		// by using the correct interface
+		f0 = mix(f0, f0_Clear_Coat_To_Surface(f0), clearcoat);
+	}
 
-		#ifndef AMBIENT_LIGHT_DISABLED
-			{
-		#if defined(DIFFUSE_TOON)
-				//simplify for toon, as
-				indirect_specular_light *= specular * metallic * albedo * 2.0;
-		#else
-				// Base Layer
-				float NdotV = clamp(dot(normal, view), 0.0001, 1.0);
-				vec2 envBRDF = prefiltered_dfg(roughness, NdotV).xy;
-				// Multiscattering
-				energy_compensation = get_energy_compensation(f0, envBRDF.y);
+	if ((lighting_flags & DEFERRED_FLAG_AMBIENT_LIGHT_DISABLED) == 0u) {
+		if ((lighting_flags & DEFERRED_FLAG_DIFFUSE_MASK) == DEFERRED_FLAG_DIFFUSE_TOON) {
+			//simplify for toon, as
+			indirect_specular_light *= specular * metallic * albedo * 2.0;
+		} else {
+			// Base Layer
+			float NdotV = clamp(dot(normal, view), 0.0001, 1.0);
+			vec2 envBRDF = prefiltered_dfg(roughness, NdotV).xy;
+			// Multiscattering
+			energy_compensation = get_energy_compensation(f0, envBRDF.y);
 
-				// cheap luminance approximation
-				float f90 = clamp(50.0 * f0.g, metallic, 1.0);
-				indirect_specular_light *= energy_compensation * ((f90 - f0) * envBRDF.x + f0 * envBRDF.y);
+			// cheap luminance approximation
+			float f90 = clamp(50.0 * f0.g, metallic, 1.0);
+			indirect_specular_light *= energy_compensation * ((f90 - f0) * envBRDF.x + f0 * envBRDF.y);
 
-		#ifdef LIGHT_CLEARCOAT_USED
+			if ((lighting_flags & DEFERRED_FLAG_CLEARCOAT) != 0u) {
 				float geo_NdotV = max(dot(geo_normal, view), 0.0001); // We want to use geometric normal, not normal_map
 				// The clearcoat layer assumes an IOR of 1.5 (4% reflectance).
 				// Attenuate underlying diffuse/specular by clearcoat fresnel (ONLY fresnel, hence we don't just invert the BRDF below).
@@ -1223,322 +1555,293 @@ void main() {
 				// Clearcoat Layer
 				// We don't need DFG for clearcoat, so we can use the fresnel directly.
 				indirect_specular_light += cc_specular_light * F;
-		#endif
+			}
+		}
+	}
 
-		#endif // DIFFUSE_TOON
+	/////////////////////// DIRECT LIGHTS (directional + clustered omni/spot) //////////////////////////////
+
+	{ // Directional light.
+
+		// Do shadow and lighting in two passes to reduce register pressure.
+		bool receive_shadows = (lighting_flags & DEFERRED_FLAG_SHADOWS_DISABLED) == 0u;
+		uint shadow0 = 0;
+		uint shadow1 = 0;
+
+		for (uint i = 0; i < 8; i++) {
+			if (i >= scene_data.directional_light_count || !receive_shadows) {
+				break;
 			}
 
-		#endif // !AMBIENT_LIGHT_DISABLED
-		#endif // !MODE_UNSHADED
+			if (!bool(directional_lights.data[i].mask & instances.data[instance_index].layer_mask)) {
+				continue; //not masked
+			}
 
-			/////////////////////// DIRECT LIGHTS (directional + clustered omni/spot) //////////////////////////////
+			float shadow = 1.0;
 
-		#ifndef MODE_UNSHADED
+			if (directional_lights.data[i].shadow_opacity > 0.001) {
+				float depth_z = -vertex.z;
+				vec3 light_dir = directional_lights.data[i].direction;
+				vec3 base_normal_bias = geo_normal * (1.0 - max(0.0, dot(light_dir, -geo_normal)));
 
-			{ // Directional light.
+#define BIAS_FUNC(m_var, m_idx)                                                                 \
+	m_var.xyz += light_dir * directional_lights.data[i].shadow_bias[m_idx];                     \
+	vec3 normal_bias = base_normal_bias * directional_lights.data[i].shadow_normal_bias[m_idx]; \
+	normal_bias -= light_dir * dot(light_dir, normal_bias);                                     \
+	m_var.xyz += normal_bias;
 
-				// Do shadow and lighting in two passes to reduce register pressure.
-		#ifndef SHADOWS_DISABLED
-				uint shadow0 = 0;
-				uint shadow1 = 0;
+				{
+					vec4 pssm_coord;
+					float blur_factor;
 
-				for (uint i = 0; i < 8; i++) {
-					if (i >= scene_data.directional_light_count) {
-						break;
-					}
+					if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
+						vec4 v = vec4(vertex, 1.0);
 
-					if (!bool(directional_lights.data[i].mask & instances.data[instance_index].layer_mask)) {
-						continue; //not masked
-					}
+						BIAS_FUNC(v, 0)
 
-					float shadow = 1.0;
+						pssm_coord = (directional_lights.data[i].shadow_matrix1 * v);
+						blur_factor = 1.0;
+					} else if (depth_z < directional_lights.data[i].shadow_split_offsets.y) {
+						vec4 v = vec4(vertex, 1.0);
 
-					if (directional_lights.data[i].shadow_opacity > 0.001) {
-						float depth_z = -vertex.z;
-						vec3 light_dir = directional_lights.data[i].direction;
-						vec3 base_normal_bias = geo_normal * (1.0 - max(0.0, dot(light_dir, -geo_normal)));
+						BIAS_FUNC(v, 1)
 
-		#define BIAS_FUNC(m_var, m_idx)                                                                 \
-			m_var.xyz += light_dir * directional_lights.data[i].shadow_bias[m_idx];                     \
-			vec3 normal_bias = base_normal_bias * directional_lights.data[i].shadow_normal_bias[m_idx]; \
-			normal_bias -= light_dir * dot(light_dir, normal_bias);                                     \
-			m_var.xyz += normal_bias;
+						pssm_coord = (directional_lights.data[i].shadow_matrix2 * v);
+						// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
+						blur_factor = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.y;
+					} else if (depth_z < directional_lights.data[i].shadow_split_offsets.z) {
+						vec4 v = vec4(vertex, 1.0);
 
-						{
-							vec4 pssm_coord;
-							float blur_factor;
+						BIAS_FUNC(v, 2)
 
-							if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
-								vec4 v = vec4(vertex, 1.0);
-
-								BIAS_FUNC(v, 0)
-
-								pssm_coord = (directional_lights.data[i].shadow_matrix1 * v);
-								blur_factor = 1.0;
-							} else if (depth_z < directional_lights.data[i].shadow_split_offsets.y) {
-								vec4 v = vec4(vertex, 1.0);
-
-								BIAS_FUNC(v, 1)
-
-								pssm_coord = (directional_lights.data[i].shadow_matrix2 * v);
-								// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
-								blur_factor = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.y;
-							} else if (depth_z < directional_lights.data[i].shadow_split_offsets.z) {
-								vec4 v = vec4(vertex, 1.0);
-
-								BIAS_FUNC(v, 2)
-
-								pssm_coord = (directional_lights.data[i].shadow_matrix3 * v);
-								// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
-								blur_factor = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.z;
-							} else {
-								vec4 v = vec4(vertex, 1.0);
-
-								BIAS_FUNC(v, 3)
-
-								pssm_coord = (directional_lights.data[i].shadow_matrix4 * v);
-								// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
-								blur_factor = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.w;
-							}
-
-							pssm_coord /= pssm_coord.w;
-
-							shadow = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor + (1.0 - blur_factor) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, frag_coord);
-
-							if (directional_lights.data[i].blend_splits) {
-								float pssm_blend;
-								float blur_factor2;
-
-								if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
-									vec4 v = vec4(vertex, 1.0);
-									BIAS_FUNC(v, 1)
-									pssm_coord = (directional_lights.data[i].shadow_matrix2 * v);
-									pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.x - directional_lights.data[i].shadow_split_offsets.x * 0.1, directional_lights.data[i].shadow_split_offsets.x, depth_z);
-									// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
-									blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.y;
-								} else if (depth_z < directional_lights.data[i].shadow_split_offsets.y) {
-									vec4 v = vec4(vertex, 1.0);
-									BIAS_FUNC(v, 2)
-									pssm_coord = (directional_lights.data[i].shadow_matrix3 * v);
-									pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.y - directional_lights.data[i].shadow_split_offsets.y * 0.1, directional_lights.data[i].shadow_split_offsets.y, depth_z);
-									// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
-									blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.z;
-								} else if (depth_z < directional_lights.data[i].shadow_split_offsets.z) {
-									vec4 v = vec4(vertex, 1.0);
-									BIAS_FUNC(v, 3)
-									pssm_coord = (directional_lights.data[i].shadow_matrix4 * v);
-									pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.z - directional_lights.data[i].shadow_split_offsets.z * 0.1, directional_lights.data[i].shadow_split_offsets.z, depth_z);
-									// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
-									blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.w;
-								} else {
-									pssm_blend = 0.0; //if no blend, same coord will be used (divide by z will result in same value, and already cached)
-									blur_factor2 = 1.0;
-								}
-
-								pssm_coord /= pssm_coord.w;
-
-								float shadow2 = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, frag_coord);
-								shadow = mix(shadow, shadow2, pssm_blend);
-							}
-						}
-
-						shadow = mix(shadow, 1.0, smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, vertex.z)); //done with negative values for performance
-
-		#undef BIAS_FUNC
-					} // shadows
-
-					if (i < 4) {
-						shadow0 |= uint(clamp(shadow * 255.0, 0.0, 255.0)) << (i * 8);
+						pssm_coord = (directional_lights.data[i].shadow_matrix3 * v);
+						// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
+						blur_factor = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.z;
 					} else {
-						shadow1 |= uint(clamp(shadow * 255.0, 0.0, 255.0)) << ((i - 4) * 8);
-					}
-				}
-		#endif // SHADOWS_DISABLED
+						vec4 v = vec4(vertex, 1.0);
 
-				for (uint i = 0; i < 8; i++) {
-					if (i >= scene_data.directional_light_count) {
-						break;
-					}
+						BIAS_FUNC(v, 3)
 
-					if (!bool(directional_lights.data[i].mask & instances.data[instance_index].layer_mask)) {
-						continue; //not masked
+						pssm_coord = (directional_lights.data[i].shadow_matrix4 * v);
+						// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
+						blur_factor = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.w;
 					}
 
-					float shadow = 1.0;
-		#ifndef SHADOWS_DISABLED
-					if (i < 4) {
-						shadow = float(shadow0 >> (i * 8u) & 0xFFu) / 255.0;
-					} else {
-						shadow = float(shadow1 >> ((i - 4u) * 8u) & 0xFFu) / 255.0;
-					}
+					pssm_coord /= pssm_coord.w;
 
-					shadow = mix(1.0, shadow, directional_lights.data[i].shadow_opacity);
-		#endif
+					shadow = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor + (1.0 - blur_factor) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, frag_coord);
 
-					light_compute(normal, directional_lights.data[i].direction, normalize(view),
-							directional_lights.data[i].color * directional_lights.data[i].energy,
-							true, shadow, f0, roughness, metallic, directional_lights.data[i].specular, albedo, alpha, energy_compensation,
-		#ifdef LIGHT_BACKLIGHT_USED
-							backlight,
-		#endif
-		#ifdef LIGHT_RIM_USED
-							rim, rim_tint,
-		#endif
-		#ifdef LIGHT_CLEARCOAT_USED
-							clearcoat, clearcoat_roughness, geo_normal,
-		#endif // LIGHT_CLEARCOAT_USED
-		#ifdef LIGHT_ANISOTROPY_USED
-							binormal,
-							tangent, anisotropy,
-		#endif
-							diffuse_light,
-							direct_specular_light);
-				}
-			}
+					if (directional_lights.data[i].blend_splits) {
+						float pssm_blend;
+						float blur_factor2;
 
-			{ //omni lights
-
-				uint cluster_omni_offset = cluster_offset;
-
-				uint item_min;
-				uint item_max;
-				uint item_from;
-				uint item_to;
-
-				cluster_get_item_range(cluster_omni_offset + implementation_data.max_cluster_element_count_div_32 + cluster_z, item_min, item_max, item_from, item_to);
-
-				item_from = subgroupBroadcastFirst(subgroupMin(item_from));
-				item_to = subgroupBroadcastFirst(subgroupMax(item_to));
-
-				for (uint i = item_from; i < item_to; i++) {
-					uint mask = cluster_buffer.data[cluster_omni_offset + i];
-					mask &= cluster_get_range_clip_mask(i, item_min, item_max);
-
-					uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
-					while (merged_mask != 0) {
-						uint bit = findMSB(merged_mask);
-						merged_mask &= ~(1u << bit);
-
-						if (((1u << bit) & mask) == 0) { //do not process if not originally here
-							continue;
+						if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {
+							vec4 v = vec4(vertex, 1.0);
+							BIAS_FUNC(v, 1)
+							pssm_coord = (directional_lights.data[i].shadow_matrix2 * v);
+							pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.x - directional_lights.data[i].shadow_split_offsets.x * 0.1, directional_lights.data[i].shadow_split_offsets.x, depth_z);
+							// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
+							blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.y;
+						} else if (depth_z < directional_lights.data[i].shadow_split_offsets.y) {
+							vec4 v = vec4(vertex, 1.0);
+							BIAS_FUNC(v, 2)
+							pssm_coord = (directional_lights.data[i].shadow_matrix3 * v);
+							pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.y - directional_lights.data[i].shadow_split_offsets.y * 0.1, directional_lights.data[i].shadow_split_offsets.y, depth_z);
+							// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
+							blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.z;
+						} else if (depth_z < directional_lights.data[i].shadow_split_offsets.z) {
+							vec4 v = vec4(vertex, 1.0);
+							BIAS_FUNC(v, 3)
+							pssm_coord = (directional_lights.data[i].shadow_matrix4 * v);
+							pssm_blend = smoothstep(directional_lights.data[i].shadow_split_offsets.z - directional_lights.data[i].shadow_split_offsets.z * 0.1, directional_lights.data[i].shadow_split_offsets.z, depth_z);
+							// Adjust shadow blur with reference to the first split to reduce discrepancy between shadow splits.
+							blur_factor2 = directional_lights.data[i].shadow_split_offsets.x / directional_lights.data[i].shadow_split_offsets.w;
+						} else {
+							pssm_blend = 0.0; //if no blend, same coord will be used (divide by z will result in same value, and already cached)
+							blur_factor2 = 1.0;
 						}
 
-						uint light_index = 32 * i + bit;
+						pssm_coord /= pssm_coord.w;
 
-						if (!bool(omni_lights.data[light_index].mask & instances.data[instance_index].layer_mask)) {
-							continue; //not masked
-						}
-
-						light_process_omni(light_index, vertex, view, normal, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, energy_compensation, frag_coord,
-		#ifdef LIGHT_BACKLIGHT_USED
-								backlight,
-		#endif
-		#ifdef LIGHT_RIM_USED
-								rim,
-								rim_tint,
-		#endif
-		#ifdef LIGHT_CLEARCOAT_USED
-								clearcoat, clearcoat_roughness, geo_normal,
-		#endif // LIGHT_CLEARCOAT_USED
-		#ifdef LIGHT_ANISOTROPY_USED
-								binormal, tangent, anisotropy,
-		#endif
-								diffuse_light, direct_specular_light);
+						float shadow2 = sample_directional_pcf_shadow(directional_shadow_atlas, scene_data.directional_shadow_pixel_size * directional_lights.data[i].soft_shadow_scale * (blur_factor2 + (1.0 - blur_factor2) * float(directional_lights.data[i].blend_splits)), pssm_coord, scene_data.taa_frame_count, frag_coord);
+						shadow = mix(shadow, shadow2, pssm_blend);
 					}
 				}
+
+				shadow = mix(shadow, 1.0, smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, vertex.z)); //done with negative values for performance
+
+#undef BIAS_FUNC
+			} // shadows
+
+			if (i < 4) {
+				shadow0 |= uint(clamp(shadow * 255.0, 0.0, 255.0)) << (i * 8);
+			} else {
+				shadow1 |= uint(clamp(shadow * 255.0, 0.0, 255.0)) << ((i - 4) * 8);
 			}
-
-			{ //spot lights
-
-				uint cluster_spot_offset = cluster_offset + implementation_data.cluster_type_size;
-
-				uint item_min;
-				uint item_max;
-				uint item_from;
-				uint item_to;
-
-				cluster_get_item_range(cluster_spot_offset + implementation_data.max_cluster_element_count_div_32 + cluster_z, item_min, item_max, item_from, item_to);
-
-				item_from = subgroupBroadcastFirst(subgroupMin(item_from));
-				item_to = subgroupBroadcastFirst(subgroupMax(item_to));
-
-				for (uint i = item_from; i < item_to; i++) {
-					uint mask = cluster_buffer.data[cluster_spot_offset + i];
-					mask &= cluster_get_range_clip_mask(i, item_min, item_max);
-
-					uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
-					while (merged_mask != 0) {
-						uint bit = findMSB(merged_mask);
-						merged_mask &= ~(1u << bit);
-
-						if (((1u << bit) & mask) == 0) { //do not process if not originally here
-							continue;
-						}
-
-						uint light_index = 32 * i + bit;
-
-						if (!bool(spot_lights.data[light_index].mask & instances.data[instance_index].layer_mask)) {
-							continue; //not masked
-						}
-
-						light_process_spot(light_index, vertex, view, normal, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, energy_compensation, frag_coord,
-		#ifdef LIGHT_BACKLIGHT_USED
-								backlight,
-		#endif
-		#ifdef LIGHT_RIM_USED
-								rim,
-								rim_tint,
-		#endif
-		#ifdef LIGHT_CLEARCOAT_USED
-								clearcoat, clearcoat_roughness, geo_normal,
-		#endif // LIGHT_CLEARCOAT_USED
-		#ifdef LIGHT_ANISOTROPY_USED
-								binormal, tangent, anisotropy,
-		#endif
-								diffuse_light, direct_specular_light);
-					}
-				}
-			}
-
-		#endif // !MODE_UNSHADED
-
-		#ifdef USE_SHADOW_TO_OPACITY
-			alpha = min(alpha, clamp(length(ambient_light), 0.0, 1.0));
-
-		#if defined(ALPHA_SCISSOR_USED)
-			if (alpha < alpha_scissor_threshold) {
-				return;
-			}
-		#endif // ALPHA_SCISSOR_USED
-
-		#endif // USE_SHADOW_TO_OPACITY
-
-			/////////////////////// OUTPUT /////////////////////////////
-
-			//nothing happens, so a tree-ssa optimizer will result in no fragment shader :)
-
-			// multiply by albedo
-			diffuse_light *= albedo; // ambient must be multiplied by albedo at the end
-
-			// apply direct light AO
-			diffuse_light *= ao;
-			direct_specular_light *= ao;
-
-			// apply metallic
-			diffuse_light *= 1.0 - metallic;
-			ambient_light *= 1.0 - metallic;
-
-			alpha *= scene_data.pass_alpha_multiplier;
-
-		#ifdef MODE_UNSHADED
-			frag_color = vec4(albedo, alpha);
-		#else
-			frag_color = vec4(emission + ambient_light + diffuse_light + direct_specular_light + indirect_specular_light, alpha);
-		#endif //MODE_UNSHADED
-
 		}
 
-		imageStore(color_output, ivec2(pixel), frag_color);
+		for (uint i = 0; i < 8; i++) {
+			if (i >= scene_data.directional_light_count) {
+				break;
+			}
+
+			if (!bool(directional_lights.data[i].mask & instances.data[instance_index].layer_mask)) {
+				continue; //not masked
+			}
+
+			float shadow = 1.0;
+			if (receive_shadows) {
+				if (i < 4) {
+					shadow = float(shadow0 >> (i * 8u) & 0xFFu) / 255.0;
+				} else {
+					shadow = float(shadow1 >> ((i - 4u) * 8u) & 0xFFu) / 255.0;
+				}
+
+				shadow = mix(1.0, shadow, directional_lights.data[i].shadow_opacity);
+			}
+
+			light_compute(normal, directional_lights.data[i].direction, normalize(view),
+					directional_lights.data[i].color * directional_lights.data[i].energy,
+					true, shadow, f0, roughness, metallic, directional_lights.data[i].specular, albedo, alpha, energy_compensation, lighting_flags,
+#ifdef LIGHT_BACKLIGHT_USED
+					backlight,
+#endif
+#ifdef LIGHT_RIM_USED
+					rim, rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+					clearcoat, clearcoat_roughness, geo_normal,
+#endif // LIGHT_CLEARCOAT_USED
+#ifdef LIGHT_ANISOTROPY_USED
+					binormal,
+					tangent, anisotropy,
+#endif
+					diffuse_light,
+					direct_specular_light);
+		}
 	}
+
+	{ //omni lights
+
+		uint cluster_omni_offset = cluster_offset;
+
+		uint item_min;
+		uint item_max;
+		uint item_from;
+		uint item_to;
+
+		cluster_get_item_range(cluster_omni_offset + implementation_data.max_cluster_element_count_div_32 + cluster_z, item_min, item_max, item_from, item_to);
+
+		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
+		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
+
+		for (uint i = item_from; i < item_to; i++) {
+			uint mask = cluster_buffer.data[cluster_omni_offset + i];
+			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
+
+			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
+			while (merged_mask != 0) {
+				uint bit = findMSB(merged_mask);
+				merged_mask &= ~(1u << bit);
+
+				if (((1u << bit) & mask) == 0) { //do not process if not originally here
+					continue;
+				}
+
+				uint light_index = 32 * i + bit;
+
+				if (!bool(omni_lights.data[light_index].mask & instances.data[instance_index].layer_mask)) {
+					continue; //not masked
+				}
+
+				light_process_omni(light_index, vertex, view, normal, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, energy_compensation, frag_coord, lighting_flags,
+#ifdef LIGHT_BACKLIGHT_USED
+						backlight,
+#endif
+#ifdef LIGHT_RIM_USED
+						rim,
+						rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+						clearcoat, clearcoat_roughness, geo_normal,
+#endif // LIGHT_CLEARCOAT_USED
+#ifdef LIGHT_ANISOTROPY_USED
+						binormal, tangent, anisotropy,
+#endif
+						diffuse_light, direct_specular_light);
+			}
+		}
+	}
+
+	{ //spot lights
+
+		uint cluster_spot_offset = cluster_offset + implementation_data.cluster_type_size;
+
+		uint item_min;
+		uint item_max;
+		uint item_from;
+		uint item_to;
+
+		cluster_get_item_range(cluster_spot_offset + implementation_data.max_cluster_element_count_div_32 + cluster_z, item_min, item_max, item_from, item_to);
+
+		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
+		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
+
+		for (uint i = item_from; i < item_to; i++) {
+			uint mask = cluster_buffer.data[cluster_spot_offset + i];
+			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
+
+			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
+			while (merged_mask != 0) {
+				uint bit = findMSB(merged_mask);
+				merged_mask &= ~(1u << bit);
+
+				if (((1u << bit) & mask) == 0) { //do not process if not originally here
+					continue;
+				}
+
+				uint light_index = 32 * i + bit;
+
+				if (!bool(spot_lights.data[light_index].mask & instances.data[instance_index].layer_mask)) {
+					continue; //not masked
+				}
+
+				light_process_spot(light_index, vertex, view, normal, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, energy_compensation, frag_coord, lighting_flags,
+#ifdef LIGHT_BACKLIGHT_USED
+						backlight,
+#endif
+#ifdef LIGHT_RIM_USED
+						rim,
+						rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+						clearcoat, clearcoat_roughness, geo_normal,
+#endif // LIGHT_CLEARCOAT_USED
+#ifdef LIGHT_ANISOTROPY_USED
+						binormal, tangent, anisotropy,
+#endif
+						diffuse_light, direct_specular_light);
+			}
+		}
+	}
+
+	/////////////////////// OUTPUT /////////////////////////////
+
+	//nothing happens, so a tree-ssa optimizer will result in no fragment shader :)
+
+	// multiply by albedo
+	diffuse_light *= albedo; // ambient must be multiplied by albedo at the end
+
+	// apply direct light AO
+	diffuse_light *= ao;
+	direct_specular_light *= ao;
+
+	// apply metallic
+	diffuse_light *= 1.0 - metallic;
+	ambient_light *= 1.0 - metallic;
+
+	// Emission (and alpha) come from the texturing pass.
+	imageStore(color_output, ivec2(pixel), vec4(base_color.rgb + ambient_light + diffuse_light + direct_specular_light + indirect_specular_light, alpha));
 }
 
+#endif // DEFERRED_PASS_LIGHTING

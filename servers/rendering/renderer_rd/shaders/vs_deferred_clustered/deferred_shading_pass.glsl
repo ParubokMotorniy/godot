@@ -91,7 +91,6 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 #else // DEFERRED_PASS_TEXTURING
 
-// Same as the forward stages, the generated user code references them (OUTPUT_IS_SRGB, IS_MULTIVIEW, CLIP_SPACE_FAR).
 #define SHADER_IS_SRGB false
 #define SHADER_SPACE_FAR 0.0
 #define OUTPUT_IS_MULTIVIEW false
@@ -885,11 +884,16 @@ void main() {
 	vec3 uv_interp_x = InterpolateWithDeriv(barycentrics, uv_interp_arr[0].x, uv_interp_arr[1].x, uv_interp_arr[2].x);
 	vec3 uv_interp_y = InterpolateWithDeriv(barycentrics, uv_interp_arr[0].y, uv_interp_arr[1].y, uv_interp_arr[2].y);
 	vec2 uv_interp = vec2(uv_interp_x.x, uv_interp_y.x);
+	// Per-pixel UV derivative, to be used by user shaders
+	vec2 uv_dx = vec2(uv_interp_x.y, uv_interp_y.y);
+	vec2 uv_dy = vec2(uv_interp_x.z, uv_interp_y.z);
 	#endif
 	#if defined(UV2_USED)
 	vec3 uv2_interp_x = InterpolateWithDeriv(barycentrics, uv2_interp_arr[0].x, uv2_interp_arr[1].x, uv2_interp_arr[2].x);
 	vec3 uv2_interp_y = InterpolateWithDeriv(barycentrics, uv2_interp_arr[0].y, uv2_interp_arr[1].y, uv2_interp_arr[2].y);
 	vec2 uv2_interp = vec2(uv2_interp_x.x, uv2_interp_y.x);
+	vec2 uv2_dx = vec2(uv2_interp_x.y, uv2_interp_y.y);
+	vec2 uv2_dy = vec2(uv2_interp_x.z, uv2_interp_y.z);
 	#endif
 	#ifdef TANGENT_USED
 	vec3 tangent_interp = InterpolateWithoutDeriv(barycentrics, tangent_interp_arr[0], tangent_interp_arr[1], tangent_interp_arr[2]);

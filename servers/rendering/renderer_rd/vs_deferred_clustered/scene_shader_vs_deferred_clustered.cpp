@@ -178,7 +178,14 @@ void SceneShaderVsDeferredClustered::ShaderData::set_code(const String &p_code) 
 
 		deferred_compute_pipeline.free();
 
-		SceneShaderVsDeferredClustered::singleton->deferred_scene_shader.get_shader()->version_set_compute_code(deferred_version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_COMPUTE], gen_code.defines);
+		ShaderCompiler::GeneratedCode deferred_gen_code;
+		{
+			MutexLock lock(SceneShaderVsDeferredClustered::singleton_mutex);
+			err = SceneShaderVsDeferredClustered::singleton->compiler.compile(RSE::SHADER_DEFERRED, code, &actions, path, deferred_gen_code);
+		}
+		ERR_FAIL_COND_MSG(err != OK, "Deferred shader compilation failed.");
+
+		SceneShaderVsDeferredClustered::singleton->deferred_scene_shader.get_shader()->version_set_compute_code(deferred_version, deferred_gen_code.code, deferred_gen_code.uniforms, deferred_gen_code.stage_globals[ShaderCompiler::STAGE_COMPUTE], deferred_gen_code.defines);
 
 		const RID deferred_shader_rid = SceneShaderVsDeferredClustered::singleton->deferred_scene_shader.get_shader()->version_get_shader(deferred_version, 0);
 		ERR_FAIL_COND_MSG(deferred_shader_rid.is_null(), "Deferred shader compilation failed.");
@@ -570,6 +577,7 @@ void SceneShaderVsDeferredClustered::init(const String p_defines) {
 
 		actions.default_filter = ShaderLanguage::FILTER_LINEAR_MIPMAP;
 		actions.default_repeat = ShaderLanguage::REPEAT_ENABLE;
+		actions.global_buffer_array_variable = "global_shader_uniforms.data";
 
 		compiler.initialize(actions);
 	}

@@ -94,6 +94,14 @@ layout(set = 0, binding = 5) uniform texture2D best_fit_normal_texture;
 layout(set = 0, binding = 6) uniform texture2D dfg;
 #endif
 
+// Global shader uniforms are read by material code
+#ifndef DEFERRED_PASS_LIGHTING
+layout(set = 0, binding = 7, std430) restrict readonly buffer GlobalShaderUniformData {
+	vec4 data[];
+}
+global_shader_uniforms;
+#endif
+
 /* Set 1: Render Pass (changes per render pass) */
 
 layout(set = 1, binding = 0, std140) uniform SceneDataBlock {

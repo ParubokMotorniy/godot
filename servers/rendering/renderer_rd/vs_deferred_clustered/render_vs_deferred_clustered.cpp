@@ -103,7 +103,6 @@ void RenderVsDeferredClustered::RenderBufferDataVsDeferredClustered::free_data()
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_VS_DEFERRED_CLUSTERED);
 		render_buffers->clear_context(RB_SCOPE_SSDS);
-		render_buffers->clear_context(RB_SCOPE_SSAO);
 	}
 
 	RendererRD::VisibilityPreprocessor::sort_free_buffers(sort);
@@ -624,11 +623,6 @@ uint32_t RenderVsDeferredClustered::_setup_environment(const RenderDataRD *p_ren
 	}
 
 	scene_state.ubo.ss_effects_flags = 0;
-	if (p_opaque_render_buffers && env.is_valid() && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
-		scene_state.ubo.ssao_ao_affect = environment_get_ssao_ao_channel_affect(env);
-		scene_state.ubo.ssao_light_affect = environment_get_ssao_direct_light_affect(env);
-		scene_state.ubo.ss_effects_flags = environment_get_ssao_enabled(env) ? (1 << 0) : 0;
-	}
 
 	RD::get_singleton()->buffer_update(scene_state.implementation_uniform_buffers[uniform_buffer_index], 0, sizeof(SceneState::UBO), &scene_state.ubo);
 
@@ -954,32 +948,6 @@ void RenderVsDeferredClustered::_render_shadows(RenderDataRD *p_render_data) {
 	_render_shadow_end();
 }
 
-void RenderVsDeferredClustered::_process_ssao(RenderDataRD *p_render_data, RID p_normal_roughness) {
-	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
-	Ref<RenderBufferDataVsDeferredClustered> rb_data = rb->get_custom_data(RB_SCOPE_VS_DEFERRED_CLUSTERED);
-	RID env = p_render_data->environment;
-
-	RENDER_TIMESTAMP("Process SSAO");
-	RD::get_singleton()->draw_command_begin_label("SSAO");
-
-	// Convert the depth buffer into linear, downsampled depth.
-	ss_effects->downsample_depth(rb, 0, p_render_data->scene_data->view_projection[0]);
-
-	RendererRD::SSEffects::SSAOSettings settings;
-	settings.radius = environment_get_ssao_radius(env);
-	settings.intensity = environment_get_ssao_intensity(env);
-	settings.power = environment_get_ssao_power(env);
-	settings.detail = environment_get_ssao_detail(env);
-	settings.horizon = environment_get_ssao_horizon(env);
-	settings.sharpness = environment_get_ssao_sharpness(env);
-	settings.full_screen_size = rb->get_internal_size();
-
-	ss_effects->ssao_allocate_buffers(rb, rb_data->ssao, settings);
-	ss_effects->generate_ssao(rb, rb_data->ssao, 0, p_normal_roughness, p_render_data->scene_data->view_projection[0], settings);
-
-	RD::get_singleton()->draw_command_end_label();
-}
-
 void RenderVsDeferredClustered::_setup_lights(RenderDataRD *p_render_data) {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
@@ -1026,7 +994,6 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 	const RendererRD::MaterialStorage::Samplers samplers = rb->get_samplers();
 	const bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
 	const RID env = p_render_data->environment;
-	const bool using_ssao = env.is_valid() && environment_get_ssao_enabled(env);
 	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
 
 	/* Setup: fill and sort the render lists */
@@ -1153,11 +1120,6 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 
 	/* 2. Shadow passes */
 	_render_shadows(p_render_data);
-
-	/* 3. SSAO (compute) */
-	if (using_ssao) {
-		_process_ssao(p_render_data, rb->get_texture_slice(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_NORMAL_ROUGHNESS, 0, 0));
-	}
 
 	/* 4. Lights and clusters */
 	_setup_lights(p_render_data);
@@ -1557,6 +1519,7 @@ void RenderVsDeferredClustered::_update_render_base_uniform_set() {
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, best_fit_normal.texture));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, dfg_lut.texture));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, material_storage->global_shader_uniforms_get_storage_buffer()));
 
 	render_base_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, scene_shader.default_shader_rd, SCENE_UNIFORM_SET);
 	if (scene_shader.deferred_shading_available) {
@@ -1637,12 +1600,7 @@ LocalVector<RD::Uniform> RendererSceneRenderImplementation::RenderVsDeferredClus
 	// Dummy: screen depth/color textures (hint_depth_texture / hint_screen_texture, used by BaseMaterial3D proximity fade / refraction) are not supported.
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 19, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH)));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 20, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
-
-	{
-		RID aot = rb.is_valid() && rb->has_texture(RB_SCOPE_SSAO, RB_FINAL) ? rb->get_texture(RB_SCOPE_SSAO, RB_FINAL) : RID();
-		RID texture = aot.is_valid() ? aot : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 21, texture));
-	}
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 21, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK)));
 
 	//leaves the vector in OK state for this thread
 	return std::move(uniforms);
@@ -1677,13 +1635,6 @@ RID RenderVsDeferredClustered::_render_buffers_get_normal_texture(Ref<RenderScen
 	Ref<RenderBufferDataVsDeferredClustered> rb_data = p_render_buffers->get_custom_data(RB_SCOPE_VS_DEFERRED_CLUSTERED);
 	return rb_data.is_valid() && rb_data->has_normal_roughness() ? rb_data->get_normal_roughness() : RID();
 }
-
-void RenderVsDeferredClustered::environment_set_ssao_quality(RSE::EnvironmentSSAOQuality p_quality, bool p_half_size, float p_adaptive_target, int p_blur_passes, float p_fadeout_from, float p_fadeout_to) {
-	ERR_FAIL_NULL(ss_effects);
-	ERR_FAIL_COND(p_quality < RSE::EnvironmentSSAOQuality::ENV_SSAO_QUALITY_VERY_LOW || p_quality > RSE::EnvironmentSSAOQuality::ENV_SSAO_QUALITY_ULTRA);
-	ss_effects->ssao_set_quality(p_quality, p_half_size, p_adaptive_target, p_blur_passes, p_fadeout_from, p_fadeout_to);
-}
-
 /* Geometry instances */
 
 RenderVsDeferredClustered *RenderVsDeferredClustered::singleton = nullptr;
@@ -2038,16 +1989,10 @@ RenderVsDeferredClustered::RenderVsDeferredClustered() {
 	_create_lut(best_fit_normal, RD::DATA_FORMAT_R8_UNORM, 1024);
 	_create_lut(dfg_lut, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, 128);
 
-	ss_effects = memnew(RendererRD::SSEffects);
 	visbility_preprocessor = memnew(RendererRD::VisibilityPreprocessor);
 }
 
 RenderVsDeferredClustered::~RenderVsDeferredClustered() {
-	if (ss_effects != nullptr) {
-		memdelete(ss_effects);
-		ss_effects = nullptr;
-	}
-
 	if (visbility_preprocessor != nullptr) {
 		memdelete(visbility_preprocessor);
 		visbility_preprocessor = nullptr;

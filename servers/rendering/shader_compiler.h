@@ -120,6 +120,7 @@ private:
 	const ShaderLanguage::ShaderNode *shader = nullptr;
 	const ShaderLanguage::FunctionNode *function = nullptr;
 	StringName current_func_name;
+	bool deferred_texture_grad = false; // SHADER_DEFERRED: if sample with textureGrad using uv_dx/uv_dy in fragment().
 	StringName time_name;
 	HashSet<StringName> texture_functions;
 

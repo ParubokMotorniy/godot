@@ -62,7 +62,6 @@ namespace RendererSceneRenderImplementation {
  *   1. visibility pass (raster, R32G32_UINT visibility buffer: (primitive id + 1) << 1 | front facing, draw group << 16 | instance in draw),
  *      followed by the sort pass (compute, VisibilityPreprocessor: pixels binned by material slot),
  *   2. shadow passes (directional atlas, positional atlas, cubemap + DP),
- *   3. SSAO compute pass (RendererRD::SSEffects),
  *   4. light/cluster setup,
  *   5. deferred shading pass (compute, one indirect dispatch per material slot, writes the opaque pixels of the
  *      color buffer; the clustered forward opaque color pass is disabled),
@@ -107,7 +106,6 @@ public:
 
 	public:
 		ClusterBuilderRD *cluster_builder = nullptr;
-		RendererRD::SSEffects::SSAORenderBuffers ssao;
 		RendererRD::VisibilityPreprocessor::SortBuffers sort;
 
 		// GPU copies of the per-frame deferred records (see _fill_deferred_records()).
@@ -594,8 +592,6 @@ private:
 
 	/* Effects */
 
-	RendererRD::SSEffects *ss_effects = nullptr;
-
 	/* Cluster builder */
 
 	ClusterBuilderSharedDataRD cluster_builder_shared;
@@ -611,7 +607,6 @@ private:
 
 	/* Render Scene */
 	void _render_shadows(RenderDataRD *p_render_data);
-	void _process_ssao(RenderDataRD *p_render_data, RID p_normal_roughness);
 	void _setup_lights(RenderDataRD *p_render_data);
 
 	RendererRD::VisibilityPreprocessor *visbility_preprocessor = nullptr;
@@ -622,7 +617,7 @@ protected:
 	virtual RID _render_buffers_get_normal_texture(Ref<RenderSceneBuffersRD> p_render_buffers) override;
 	virtual RID _render_buffers_get_velocity_texture(Ref<RenderSceneBuffersRD> p_render_buffers) override { return RID(); } // Dummy: required by RendererSceneRenderRD, no motion vectors.
 
-	virtual void environment_set_ssao_quality(RSE::EnvironmentSSAOQuality p_quality, bool p_half_size, float p_adaptive_target, int p_blur_passes, float p_fadeout_from, float p_fadeout_to) override;
+	virtual void environment_set_ssao_quality(RSE::EnvironmentSSAOQuality p_quality, bool p_half_size, float p_adaptive_target, int p_blur_passes, float p_fadeout_from, float p_fadeout_to) override {}
 	// Dummy: required by RendererSceneRender, SSIL is not supported.
 	virtual void environment_set_ssil_quality(RSE::EnvironmentSSILQuality p_quality, bool p_half_size, float p_adaptive_target, int p_blur_passes, float p_fadeout_from, float p_fadeout_to) override {}
 	// Dummy: required by RendererSceneRender, SSR is not supported.

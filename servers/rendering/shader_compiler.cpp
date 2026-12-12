@@ -1236,6 +1236,24 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 
 					code += "(";
 
+					// Deferred compute has no implicit derivatives: sample fragment() lookups with the analytic UV derivatives.
+					// Helper functions can't see uv_dx/uv_dy, so they (and everything else) keep the implicit-LOD call.
+					bool use_texture_grad = false;
+					bool use_uv2_grad = false;
+					if (deferred_texture_grad && is_internal_func && current_func_name == SNAME("fragment") && onode->arguments.size() == 3) {
+						const SL::DataType sampler_type = onode->arguments[1]->get_datatype();
+						if (vnode->name == "texture") {
+							use_texture_grad = sampler_type == SL::TYPE_SAMPLER2D || sampler_type == SL::TYPE_SAMPLER2DARRAY;
+						} else if (vnode->name == "textureProj") {
+							use_texture_grad = sampler_type == SL::TYPE_SAMPLER2D;
+						}
+						// StandardMaterial3D samples UV2 through UV2 or base_uv2; every other coordinate gets the UV derivatives.
+						if (use_texture_grad && onode->arguments[2]->type == SL::Node::NODE_TYPE_VARIABLE) {
+							const StringName coord_name = static_cast<const SL::VariableNode *>(onode->arguments[2])->name;
+							use_uv2_grad = coord_name == SNAME("UV2") || coord_name == SNAME("base_uv2");
+						}
+					}
+
 					// if color backbuffer, depth backbuffer or normal roughness texture is used,
 					// we will add logic to automatically switch between
 					// sampler2D and sampler2D array and vec2 UV and vec3 UV.
@@ -1415,6 +1433,17 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 							code += node_code;
 						}
 					}
+					if (use_texture_grad && !is_screen_texture && !is_radiance_texture && !is_normal_roughness_texture && !multiview_uv_needed) {
+						const String func_name = vnode->name;
+						code = code.replace_first(func_name + "(", func_name + "Grad(");
+						const StringName uv_name = use_uv2_grad ? SNAME("UV2") : SNAME("UV");
+						code += use_uv2_grad ? ", uv2_dx, uv2_dy" : ", uv_dx, uv_dy";
+						// The derivatives are only declared when the shader uses that UV channel.
+						if (p_default_actions.usage_defines.has(uv_name) && !used_name_defines.has(uv_name)) {
+							r_gen_code.defines.push_back(p_default_actions.usage_defines[uv_name]);
+							used_name_defines.insert(uv_name);
+						}
+					}
 					code += ")";
 					if (is_screen_texture && !texture_func_returns_data && actions.apply_luminance_multiplier) {
 						if (RS::get_singleton()->is_low_end()) {
@@ -1545,10 +1574,14 @@ ShaderLanguage::DataType ShaderCompiler::_get_global_shader_uniform_type(const S
 }
 
 Error ShaderCompiler::compile(RSE::ShaderMode p_mode, const String &p_code, IdentifierActions *p_actions, const String &p_path, GeneratedCode &r_gen_code) {
+	// SHADER_DEFERRED is the spatial shader language, compiled for the deferred compute pass. With nuances.
+	deferred_texture_grad = p_mode == RSE::SHADER_DEFERRED;
+	const RSE::ShaderMode types_mode = deferred_texture_grad ? RSE::SHADER_SPATIAL : p_mode;
+
 	SL::ShaderCompileInfo info;
-	info.functions = ShaderTypes::get_singleton()->get_functions(p_mode);
-	info.render_modes = ShaderTypes::get_singleton()->get_modes(p_mode);
-	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(p_mode);
+	info.functions = ShaderTypes::get_singleton()->get_functions(types_mode);
+	info.render_modes = ShaderTypes::get_singleton()->get_modes(types_mode);
+	info.stencil_modes = ShaderTypes::get_singleton()->get_stencil_modes(types_mode);
 	info.shader_types = ShaderTypes::get_singleton()->get_types();
 	info.global_shader_uniform_type_func = _get_global_shader_uniform_type;
 	info.base_varying_index = actions.base_varying_index;

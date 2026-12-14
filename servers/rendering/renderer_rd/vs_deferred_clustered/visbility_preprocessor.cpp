@@ -14,6 +14,7 @@ VisibilityPreprocessor::VisibilityPreprocessor() {
 	sort_modes.push_back("\n#define MODE_DISPATCH_ARGS\n"); // SORT_MODE_DISPATCH_ARGS
 	sort_modes.push_back("\n#define MODE_PREFIX_SUM\n"); // SORT_MODE_PREFIX_SUM
 	sort_modes.push_back("\n#define MODE_SORT_PIXELS\n"); // SORT_MODE_SORT_PIXELS
+	sort_modes.push_back("\n#define MODE_PREFIX_SUM_GEOM\n"); // SORT_MODE_PREFIX_SUM_GEOM
 
 	sort_pass.shader.initialize(sort_modes, "\n#define RECONSTRUCT_LOCAL_SIZE " + itos(RECONSTRUCT_LOCAL_SIZE) + "\n");
 	sort_pass.shader_version = sort_pass.shader.version_create();
@@ -32,11 +33,14 @@ VisibilityPreprocessor::~VisibilityPreprocessor() {
 	sort_pass.shader.version_free(sort_pass.shader_version);
 }
 
-void VisibilityPreprocessor::sort_allocate_buffers(SortBuffers &p_buffers, const Size2i &p_size, uint32_t p_slot_count) {
+void VisibilityPreprocessor::sort_allocate_buffers(SortBuffers &p_buffers, const Size2i &p_size, uint32_t p_slot_count, uint32_t geom_rec_count) {
 	RD *rd = RD::get_singleton();
 
-	if (p_buffers.slot_capacity < p_slot_count || p_buffers.slot_capacity == 0) {
-		RID *rids[] = { &p_buffers.slot_counts_buffer, &p_buffers.slot_offsets_buffer, &p_buffers.slot_cursors_buffer, &p_buffers.dispatch_args_buffer };
+	const bool slots_out_of_date = p_buffers.slot_capacity < p_slot_count || p_buffers.slot_capacity == 0;
+	const bool geom_out_of_date = p_buffers.geom_capacity < geom_rec_count || p_buffers.geom_capacity == 0;
+
+	if (slots_out_of_date || geom_out_of_date) {
+		RID *rids[] = { &p_buffers.slot_counts_buffer, &p_buffers.slot_offsets_buffer, &p_buffers.slot_cursors_buffer, &p_buffers.dispatch_args_buffer, &p_buffers.geom_counts_buffer, &p_buffers.geom_offsets_buffer };
 		for (RID *rid : rids) {
 			if (rid->is_valid()) {
 				rd->free_rid(*rid);
@@ -44,6 +48,7 @@ void VisibilityPreprocessor::sort_allocate_buffers(SortBuffers &p_buffers, const
 		}
 
 		p_buffers.slot_capacity = MAX(Math::next_power_of_2(p_slot_count), 64u);
+		p_buffers.geom_capacity = MAX(Math::next_power_of_2(geom_rec_count), 64u);
 
 		p_buffers.slot_counts_buffer = rd->storage_buffer_create(p_buffers.slot_capacity * sizeof(uint32_t));
 		rd->set_resource_name(p_buffers.slot_counts_buffer, "VSDC slot pixel counts");
@@ -51,7 +56,13 @@ void VisibilityPreprocessor::sort_allocate_buffers(SortBuffers &p_buffers, const
 		p_buffers.slot_offsets_buffer = rd->storage_buffer_create(p_buffers.slot_capacity * sizeof(uint32_t));
 		rd->set_resource_name(p_buffers.slot_offsets_buffer, "VSDC slot pixel list offsets");
 
-		p_buffers.slot_cursors_buffer = rd->storage_buffer_create(p_buffers.slot_capacity * sizeof(uint32_t));
+		p_buffers.geom_counts_buffer = rd->storage_buffer_create(p_buffers.geom_capacity * p_buffers.slot_capacity * sizeof(uint32_t));
+		rd->set_resource_name(p_buffers.geom_counts_buffer, "VSDC geom pixel counts");
+
+		p_buffers.geom_offsets_buffer = rd->storage_buffer_create(p_buffers.geom_capacity * p_buffers.slot_capacity * sizeof(uint32_t));
+		rd->set_resource_name(p_buffers.geom_offsets_buffer, "VSDC geom pixel list offsets");
+
+		p_buffers.slot_cursors_buffer = rd->storage_buffer_create(p_buffers.geom_capacity * p_buffers.slot_capacity * sizeof(uint32_t));
 		rd->set_resource_name(p_buffers.slot_cursors_buffer, "VSDC slot scatter cursors");
 
 		p_buffers.dispatch_args_buffer = rd->storage_buffer_create(p_buffers.slot_capacity * DISPATCH_ARGS_STRIDE, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
@@ -70,10 +81,11 @@ void VisibilityPreprocessor::sort_allocate_buffers(SortBuffers &p_buffers, const
 	}
 
 	p_buffers.slot_count = p_slot_count;
+	p_buffers.geom_count = geom_rec_count;
 }
 
 void VisibilityPreprocessor::sort_free_buffers(SortBuffers &p_buffers) {
-	RID *rids[] = { &p_buffers.slot_counts_buffer, &p_buffers.slot_offsets_buffer, &p_buffers.slot_cursors_buffer, &p_buffers.dispatch_args_buffer, &p_buffers.pixel_list_buffer };
+	RID *rids[] = { &p_buffers.slot_counts_buffer, &p_buffers.slot_offsets_buffer, &p_buffers.slot_cursors_buffer, &p_buffers.dispatch_args_buffer, &p_buffers.pixel_list_buffer, &p_buffers.geom_counts_buffer, &p_buffers.geom_offsets_buffer };
 	for (RID *rid : rids) {
 		if (rid->is_valid()) {
 			RD::get_singleton()->free_rid(*rid);
@@ -92,13 +104,15 @@ void VisibilityPreprocessor::sort_pixels(const SortBuffers &p_buffers, RID p_vis
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 
 	rd->buffer_clear(p_buffers.slot_counts_buffer, 0, p_buffers.slot_count * sizeof(uint32_t));
-	rd->buffer_clear(p_buffers.slot_cursors_buffer, 0, p_buffers.slot_count * sizeof(uint32_t));
+	rd->buffer_clear(p_buffers.geom_counts_buffer, 0, p_buffers.geom_count * p_buffers.slot_count * sizeof(uint32_t));
+	rd->buffer_clear(p_buffers.slot_cursors_buffer, 0, p_buffers.geom_count * p_buffers.slot_count * sizeof(uint32_t));
 
 	SortPushConstant push_constant = {};
 	push_constant.screen_size[0] = p_size.x;
 	push_constant.screen_size[1] = p_size.y;
 	push_constant.slot_count = p_buffers.slot_count;
 	push_constant.draw_record_count = p_draw_record_count;
+	push_constant.geometry_count = p_buffers.geom_count;
 
 	RD::Uniform u_slot_counts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_buffers.slot_counts_buffer);
 	RID sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -109,6 +123,9 @@ void VisibilityPreprocessor::sort_pixels(const SortBuffers &p_buffers, RID p_vis
 	RD::Uniform u_slot_cursors(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_buffers.slot_cursors_buffer);
 	RD::Uniform u_pixel_list(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_buffers.pixel_list_buffer);
 
+	RD::Uniform u_geom_counts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, p_buffers.geom_counts_buffer);
+	RD::Uniform u_geom_offsets(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, p_buffers.geom_offsets_buffer);
+
 	//count pixels per material slot
 	{
 		rd->draw_command_begin_label("Count Pixels Per Material Slot");
@@ -117,7 +134,7 @@ void VisibilityPreprocessor::sort_pixels(const SortBuffers &p_buffers, RID p_vis
 
 		RD::ComputeListID compute_list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(compute_list, sort_pass.pipelines[SORT_MODE_COUNT].get_rid());
-		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_slot_counts, u_visibility, u_draw_records), 0);
+		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_slot_counts, u_visibility, u_draw_records, u_geom_counts), 0);
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SortPushConstant));
 		rd->compute_list_dispatch_threads(compute_list, p_size.x, p_size.y, 1);
 		rd->compute_list_end();
@@ -157,6 +174,22 @@ void VisibilityPreprocessor::sort_pixels(const SortBuffers &p_buffers, RID p_vis
 		rd->draw_command_end_label();
 	}
 
+	//compute offsets into the pixel list within material slot range, per geometry record
+	{
+		rd->draw_command_begin_label("Compute Geometry Record Offsets");
+
+		RID shader = sort_pass.shader.version_get_shader(sort_pass.shader_version, SORT_MODE_PREFIX_SUM_GEOM);
+
+		RD::ComputeListID compute_list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(compute_list, sort_pass.pipelines[SORT_MODE_PREFIX_SUM_GEOM].get_rid());
+		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_geom_counts, u_geom_offsets), 0);
+		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SortPushConstant));
+		rd->compute_list_dispatch_threads(compute_list, p_buffers.slot_count, 1, 1);
+		rd->compute_list_end();
+
+		rd->draw_command_end_label();
+	}
+
 	//scatter the pixels into their material slot's range of the pixel list
 	{
 		rd->draw_command_begin_label("Sort Pixels By Material Slot");
@@ -165,7 +198,7 @@ void VisibilityPreprocessor::sort_pixels(const SortBuffers &p_buffers, RID p_vis
 
 		RD::ComputeListID compute_list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(compute_list, sort_pass.pipelines[SORT_MODE_SORT_PIXELS].get_rid());
-		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_visibility, u_draw_records, u_slot_offsets, u_slot_cursors, u_pixel_list), 0);
+		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_visibility, u_draw_records, u_slot_offsets, u_geom_offsets, u_slot_cursors, u_pixel_list), 0);
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SortPushConstant));
 		rd->compute_list_dispatch_threads(compute_list, p_size.x, p_size.y, 1);
 		rd->compute_list_end();

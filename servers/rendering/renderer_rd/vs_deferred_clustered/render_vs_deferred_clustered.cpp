@@ -1116,7 +1116,7 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 		RD::get_singleton()->draw_command_begin_label("Deferred Shading Preprocessing");
 
 		_fill_deferred_records(rb_data.ptr());
-		visbility_preprocessor->sort_allocate_buffers(rb_data->sort, screen_size, deferred_frame.material_slots.size());
+		visbility_preprocessor->sort_allocate_buffers(rb_data->sort, screen_size, deferred_frame.material_slots.size(), deferred_frame.geometry_records.size());
 		visbility_preprocessor->sort_pixels(rb_data->sort, rb_data->get_visibility_buffer(), rb_data->deferred_records.draw_records, deferred_frame.draw_records.size(), screen_size);
 
 		RD::get_singleton()->draw_command_end_label();

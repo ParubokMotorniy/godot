@@ -56,13 +56,13 @@ void VisibilityPreprocessor::sort_allocate_buffers(SortBuffers &p_buffers, const
 		p_buffers.slot_offsets_buffer = rd->storage_buffer_create(p_buffers.slot_capacity * sizeof(uint32_t));
 		rd->set_resource_name(p_buffers.slot_offsets_buffer, "VSDC slot pixel list offsets");
 
-		p_buffers.geom_counts_buffer = rd->storage_buffer_create(p_buffers.geom_capacity * p_buffers.slot_capacity * sizeof(uint32_t));
+		p_buffers.geom_counts_buffer = rd->storage_buffer_create((p_buffers.geom_capacity + 1) * p_buffers.slot_capacity * sizeof(uint32_t));
 		rd->set_resource_name(p_buffers.geom_counts_buffer, "VSDC geom pixel counts");
 
-		p_buffers.geom_offsets_buffer = rd->storage_buffer_create(p_buffers.geom_capacity * p_buffers.slot_capacity * sizeof(uint32_t));
+		p_buffers.geom_offsets_buffer = rd->storage_buffer_create((p_buffers.geom_capacity + 1) * p_buffers.slot_capacity * sizeof(uint32_t));
 		rd->set_resource_name(p_buffers.geom_offsets_buffer, "VSDC geom pixel list offsets");
 
-		p_buffers.slot_cursors_buffer = rd->storage_buffer_create(p_buffers.geom_capacity * p_buffers.slot_capacity * sizeof(uint32_t));
+		p_buffers.slot_cursors_buffer = rd->storage_buffer_create((p_buffers.geom_capacity + 1) * p_buffers.slot_capacity * sizeof(uint32_t));
 		rd->set_resource_name(p_buffers.slot_cursors_buffer, "VSDC slot scatter cursors");
 
 		p_buffers.dispatch_args_buffer = rd->storage_buffer_create(p_buffers.slot_capacity * DISPATCH_ARGS_STRIDE, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
@@ -104,8 +104,9 @@ void VisibilityPreprocessor::sort_pixels(const SortBuffers &p_buffers, RID p_vis
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 
 	rd->buffer_clear(p_buffers.slot_counts_buffer, 0, p_buffers.slot_count * sizeof(uint32_t));
-	rd->buffer_clear(p_buffers.geom_counts_buffer, 0, p_buffers.geom_count * p_buffers.slot_count * sizeof(uint32_t));
-	rd->buffer_clear(p_buffers.slot_cursors_buffer, 0, p_buffers.geom_count * p_buffers.slot_count * sizeof(uint32_t));
+	// Each slot row has geom_count entries plus one for the misaligned-pixels bin.
+	rd->buffer_clear(p_buffers.geom_counts_buffer, 0, (p_buffers.geom_count + 1) * p_buffers.slot_count * sizeof(uint32_t));
+	rd->buffer_clear(p_buffers.slot_cursors_buffer, 0, (p_buffers.geom_count + 1) * p_buffers.slot_count * sizeof(uint32_t));
 
 	SortPushConstant push_constant = {};
 	push_constant.screen_size[0] = p_size.x;
@@ -198,7 +199,7 @@ void VisibilityPreprocessor::sort_pixels(const SortBuffers &p_buffers, RID p_vis
 
 		RD::ComputeListID compute_list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(compute_list, sort_pass.pipelines[SORT_MODE_SORT_PIXELS].get_rid());
-		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_visibility, u_draw_records, u_slot_offsets, u_geom_offsets, u_slot_cursors, u_pixel_list), 0);
+		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_visibility, u_draw_records, u_slot_offsets, u_geom_offsets, u_slot_cursors, u_pixel_list, u_geom_counts), 0);
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SortPushConstant));
 		rd->compute_list_dispatch_threads(compute_list, p_size.x, p_size.y, 1);
 		rd->compute_list_end();

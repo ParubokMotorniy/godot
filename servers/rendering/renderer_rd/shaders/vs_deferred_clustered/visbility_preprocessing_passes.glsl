@@ -32,9 +32,6 @@ layout(push_constant, std430) uniform Params {
 }
 params;
 
-// Row stride of the per-(slot, geometry) tables: one entry per geometry record plus one for the misaligned-pixels bin.
-#define GEOM_STRIDE (params.geometry_count + 1u)
-
 #if defined(MODE_COUNT) || defined(MODE_DISPATCH_ARGS) || defined(MODE_PREFIX_SUM)
 layout(set = 0, binding = 0, std430) restrict
 #if !defined(MODE_COUNT)
@@ -88,17 +85,24 @@ slot_offsets;
 
 // The per-(slot, geometry) tables are dense: geometry_count x slot_count entries.
 //TODO: currently assumes worst-case size: num(geom_records)xnum(slots)
-#if defined(MODE_COUNT) || defined(MODE_PREFIX_SUM_GEOM) || defined(MODE_SORT_PIXELS)
-layout(set = 0, binding = 7, std430) buffer GeometryCounts {
+#if defined(MODE_COUNT) || defined(MODE_PREFIX_SUM_GEOM)
+layout(set = 0, binding = 7, std430) restrict
+#if defined(MODE_PREFIX_SUM_GEOM)
+		readonly
+#endif
+		buffer GeometryCounts {
 	uint data[];
 }
 geometry_counts;
 #endif
 
+//TODO: currently assumes worst-case size: num(geom_records)xnum(slots)
 #if defined(MODE_PREFIX_SUM_GEOM) || defined(MODE_SORT_PIXELS)
 layout(set = 0, binding = 8, std430) restrict
 #if defined(MODE_SORT_PIXELS)
 		readonly
+#else
+		writeonly
 #endif
 		buffer GeometryOffsets {
 	uint data[];
@@ -119,7 +123,7 @@ void main() {
 	uvec2 slot_and_geom = pixel_slot_and_geom(pixel);
 	if (slot_and_geom != uvec2(0xFFFFFFFFu)) {
 		atomicAdd(slot_counts.data[slot_and_geom.x], 1u);
-		atomicAdd(geometry_counts.data[slot_and_geom.x * GEOM_STRIDE + slot_and_geom.y], 1u);
+		atomicAdd(geometry_counts.data[slot_and_geom.x * params.geometry_count + slot_and_geom.y], 1u);
 	}
 }
 
@@ -195,26 +199,12 @@ void main() {
 		return;
 	}
 
-	uint pixelDiscardThreshold = uint(floor(float(RECONSTRUCT_LOCAL_SIZE) * 0.1));
-
-	uint row = slot * GEOM_STRIDE;
+	uint row = slot * params.geometry_count;
 	uint offset = 0u;
 	for (uint geom = 0u; geom < params.geometry_count; geom++) {
 		geometry_offsets.data[row + geom] = offset;
-
-		uint offsetStep = geometry_counts.data[row + geom];
-		uint shadeGroupRemainder = (offset + offsetStep) % 	RECONSTRUCT_LOCAL_SIZE; 
-		if( shadeGroupRemainder > pixelDiscardThreshold)
-		{
-			offset += geometry_counts.data[row + geom];
-		}else
-		{
-			offset += offsetStep - shadeGroupRemainder;
-			geometry_counts.data[row + geom] -= shadeGroupRemainder;
-		}
+		offset += geometry_counts.data[row + geom];
 	}
-	// The misaligned-pixels bin starts where the last aligned run ends.
-	geometry_offsets.data[row + params.geometry_count] = offset;
 }
 
 #endif
@@ -244,20 +234,8 @@ void main() {
 	if (slot_and_geom != uvec2(0xFFFFFFFFu))
 	{
 		uint slot = slot_and_geom.x;
-		uint slot_offset = slot * GEOM_STRIDE;
-		uint bin = slot_offset + slot_and_geom.y;
-
-		uint cursor_offset = atomicAdd(slot_cursors.data[bin], 1u);
-		if (cursor_offset < geometry_counts.data[bin])
-		{
-			pixel_list.data[slot_offsets.data[slot] + geometry_offsets.data[bin] + cursor_offset] = pixel;
-		}
-		else
-		{
-			uint trashPixelsOffset = geometry_offsets.data[slot_offset + params.geometry_count];
-			uint trashPixelListPosition = atomicAdd(slot_cursors.data[slot_offset + params.geometry_count], 1u);
-			pixel_list.data[slot_offsets.data[slot] + trashPixelsOffset + trashPixelListPosition] = pixel;
-		}
+		uint bin = slot * params.geometry_count + slot_and_geom.y;
+		pixel_list.data[slot_offsets.data[slot] + geometry_offsets.data[bin] + atomicAdd(slot_cursors.data[bin], 1u)] = pixel;
 	}
 }
 

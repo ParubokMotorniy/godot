@@ -65,13 +65,14 @@ void RendererSceneRenderImplementation::RenderVsDeferredClustered::RenderBufferD
 
 void RenderVsDeferredClustered::RenderVsDeferredClustered::RenderBufferDataVsDeferredClustered::ensure_deferred_textures() {
 	ERR_FAIL_NULL(render_buffers);
-	//TODO: address AA support in the future 
+	//TODO: address AA support in the future
 	// ERR_FAIL_COND(render_buffers->get_msaa_3d() != RS::VIEWPORT_MSAA_DISABLED);
 
 	const uint32_t usage_bits = render_buffers->get_color_usage_bits(false, false, true) | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 
 	if (!render_buffers->has_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ALBEDO)) {
-		const RD::DataFormat albedo_format = render_buffers->get_base_data_format();;
+		const RD::DataFormat albedo_format = render_buffers->get_base_data_format();
+		;
 		render_buffers->create_texture(RB_SCOPE_VS_DEFERRED_CLUSTERED, RB_TEX_VS_ALBEDO, albedo_format, usage_bits);
 	}
 
@@ -563,7 +564,7 @@ void RenderVsDeferredClustered::_deferred_compute_list(RenderBufferDataVsDeferre
 	for (uint32_t slot = 0; slot < sort.slot_count; slot++) {
 		const DeferredMaterialSlot &material_slot = deferred_frame.material_slots[slot];
 
-		const RID pipeline = material_slot.material->shader_data->deferred_compute_pipeline.get_rid();
+		const RID pipeline = material_slot.material->shader_data->deferred_texturing_pipeline.get_rid();
 		if (pipeline.is_null()) {
 			continue;
 		}
@@ -581,16 +582,42 @@ void RenderVsDeferredClustered::_deferred_compute_list(RenderBufferDataVsDeferre
 	rd->compute_list_end();
 }
 
-void RenderVsDeferredClustered::_deferred_lighting_compute_list(const Size2i &p_screen_size, RID p_render_pass_uniform_set) {
+void RenderVsDeferredClustered::_deferred_lighting_compute_list(RenderBufferDataVsDeferredClustered *p_rb_data, const Size2i &p_screen_size, RID p_render_pass_uniform_set) {
+	const RendererRD::VisibilityPreprocessor::SortBuffers &sort = p_rb_data->sort;
 	RenderingDevice *rd = RD::get_singleton();
 
 	RENDER_TIMESTAMP("Run Deferred Lighting");
 
 	RD::ComputeListID compute_list = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(compute_list, scene_shader.deferred_scene_shader.get_lighting_pipeline());
 	rd->compute_list_bind_uniform_set(compute_list, deferred_lighting_base_uniform_set, SCENE_UNIFORM_SET);
 	rd->compute_list_bind_uniform_set(compute_list, p_render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
-	rd->compute_list_dispatch_threads(compute_list, p_screen_size.x, p_screen_size.y, 1);
+
+	struct {
+		uint32_t slot;
+		uint32_t draw_record_count;
+		uint32_t geometry_record_count;
+		uint32_t slot_count;
+	} push_constant = {};
+	push_constant.draw_record_count = deferred_frame.draw_records.size();
+	push_constant.geometry_record_count = deferred_frame.geometry_records.size();
+	push_constant.slot_count = sort.slot_count;
+
+	for (uint32_t slot = 0; slot < sort.slot_count; slot++) {
+		const DeferredMaterialSlot &material_slot = deferred_frame.material_slots[slot];
+
+		const RID pipeline = material_slot.material->shader_data->deferred_lighting_pipeline.get_rid();
+		if (pipeline.is_null()) {
+			continue;
+		}
+
+		rd->compute_list_bind_compute_pipeline(compute_list, pipeline);
+
+		push_constant.slot = slot;
+		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
+
+		rd->compute_list_dispatch_indirect(compute_list, sort.dispatch_args_buffer, slot * RendererRD::VisibilityPreprocessor::DISPATCH_ARGS_STRIDE);
+	}
+
 	rd->compute_list_end();
 }
 
@@ -1170,28 +1197,27 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 	}
 
 	if (deferred_supported && rb_data->sort.slot_count > 0) {
-		
 		RD::get_singleton()->draw_command_begin_label("Render Deferred Texturing Pass");
-	
+
 		const uint32_t view_count = rb->get_view_count();
 		RD::get_singleton()->texture_clear(rb_data->get_dr_albedo(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
 		RD::get_singleton()->texture_clear(rb_data->get_dr_normal(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
 		RD::get_singleton()->texture_clear(rb_data->get_dr_flags(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
 		RD::get_singleton()->texture_clear(rb_data->get_dr_orm(), Color(0, 0, 0, 0), 0, 1, 0, view_count);
-		
+
 		uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, screen_size, screen_size, p_default_bg_color, true);
-		RID rp_uniform_set = _setup_deferred_shading_uniform_set(rb_data.ptr(), p_render_data, radiance_texture, samplers, opaque_pass_uniform_buffer_index, scene_shader.deferred_scene_shader.get_shader_rd());
+		RID rp_uniform_set = _setup_deferred_shading_uniform_set(rb_data.ptr(), p_render_data, radiance_texture, samplers, opaque_pass_uniform_buffer_index, scene_shader.deferred_scene_shader.get_texturing_shader_rd());
 		_deferred_compute_list(rb_data.ptr(), rp_uniform_set);
-		
+
 		RD::get_singleton()->draw_command_end_label();
-		
+
 		// Screen space effects working on the G-buffer (SSAO, SSIL/SSR, GI, ...) go here, between the texturing and the
 		// lighting pass: the G-buffer is the only input of the lighting pass.
-		
+
 		RD::get_singleton()->draw_command_begin_label("Render Deferred Lighting Pass");
 
 		RID lighting_rp_uniform_set = _setup_deferred_shading_uniform_set(rb_data.ptr(), p_render_data, radiance_texture, samplers, opaque_pass_uniform_buffer_index, scene_shader.deferred_scene_shader.get_lighting_shader_rd());
-		_deferred_lighting_compute_list(screen_size, lighting_rp_uniform_set);
+		_deferred_lighting_compute_list(rb_data.ptr(), screen_size, lighting_rp_uniform_set);
 
 		RD::get_singleton()->draw_command_end_label();
 	}
@@ -1534,7 +1560,7 @@ void RenderVsDeferredClustered::_update_render_base_uniform_set() {
 		if (deferred_render_base_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(deferred_render_base_uniform_set)) {
 			RD::get_singleton()->free_rid(deferred_render_base_uniform_set);
 		}
-		deferred_render_base_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, scene_shader.deferred_scene_shader.get_shader_rd(), SCENE_UNIFORM_SET);
+		deferred_render_base_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, scene_shader.deferred_scene_shader.get_texturing_shader_rd(), SCENE_UNIFORM_SET);
 
 		if (deferred_lighting_base_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(deferred_lighting_base_uniform_set)) {
 			RD::get_singleton()->free_rid(deferred_lighting_base_uniform_set);

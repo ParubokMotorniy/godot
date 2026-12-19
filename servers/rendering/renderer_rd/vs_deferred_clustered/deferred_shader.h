@@ -16,26 +16,25 @@ public:
 	bool init(const String &p_defines);
 	void duplicate_forward_uniforms(RID p_default_vec4_xform_buffer);
 
-	RID get_shader_rd() const { return shader_rd; }
-	DeferredShadingPassShaderRD *get_shader() { return &shader; }
+	RID get_texturing_shader_rd() const { return texturing_shader_rd; }
+	DeferredShadingPassShaderRD *get_texturing_shader() { return &texturing_shader; }
 
 	RID get_lighting_shader_rd() const { return lighting_shader_rd; }
-	RID get_lighting_pipeline() const { return lighting_pipeline; }
+	DeferredShadingPassShaderRD *get_lighting_shader() { return &lighting_shader; }
 
 	RID default_vec4_xform_uniform_set;
 
 private:
 	// Texturing (material) pass: one version per material (version_set_compute_code), this one has no material code.
-	DeferredShadingPassShaderRD shader;
-	RID shader_version;
-	RID shader_rd;
+	DeferredShadingPassShaderRD texturing_shader;
+	RID texturing_shader_version;
+	RID texturing_shader_rd;
 
 	// Lighting pass: same template with DEFERRED_PASS_LIGHTING, material independent, a single version without material code.
 	// e.g. one dispatch of lighting uber shader
 	DeferredShadingPassShaderRD lighting_shader;
 	RID lighting_version;
 	RID lighting_shader_rd;
-	RID lighting_pipeline;
 };
 
 } //namespace RendererSceneRenderImplementation

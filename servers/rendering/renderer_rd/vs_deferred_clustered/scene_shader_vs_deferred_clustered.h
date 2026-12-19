@@ -123,10 +123,12 @@ public:
 
 		void _create_pipeline(PipelineKey p_pipeline_key);
 		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
-		PipelineDeferredRD deferred_compute_pipeline;
+		PipelineDeferredRD deferred_texturing_pipeline;
+		PipelineDeferredRD deferred_lighting_pipeline;
 
-		RID version;
-		RID deferred_version;
+		RID forward_version;
+		RID texturing_version;
+		RID lighting_version;
 
 		std::atomic<uint64_t> vertex_input_masks[PIPELINE_VERSION_MAX] = {};
 

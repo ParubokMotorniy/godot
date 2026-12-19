@@ -404,7 +404,7 @@ private:
 
 	// Per-frame CPU table: material slot -> what has to be bound to shade it.
 	struct DeferredMaterialSlot {
-		SceneShaderVsDeferredClustered::ShaderData *shader = nullptr;
+		SceneShaderVsDeferredClustered::ShaderData *shader = nullptr; //TODO: can probably be removed, since it is cached in material
 		SceneShaderVsDeferredClustered::MaterialData *material = nullptr;
 		RID uniform_set;
 	};
@@ -435,7 +435,7 @@ private:
 
 	void _fill_deferred_records(RenderBufferDataVsDeferredClustered *p_rb_data);
 	void _deferred_compute_list(RenderBufferDataVsDeferredClustered *p_rb_data, RID p_render_pass_uniform_set);
-	void _deferred_lighting_compute_list(const Size2i &p_screen_size, RID p_render_pass_uniform_set);
+	void _deferred_lighting_compute_list(RenderBufferDataVsDeferredClustered *p_rb_data, const Size2i &p_screen_size, RID p_render_pass_uniform_set);
 
 	void _fill_instance_data(RenderListType p_render_list, int *p_render_info = nullptr, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_append = false);

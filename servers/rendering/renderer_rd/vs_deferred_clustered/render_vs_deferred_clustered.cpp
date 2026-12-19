@@ -392,6 +392,7 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 	frame.geometry_records.clear();
 	frame.geometry_map.clear();
 	frame.bda_read_buffers.clear();
+	frame.ordered_lighting_slots.clear();
 
 	uint32_t element_count = rl.elements.size();
 	if (element_count > (1u << 16)) {
@@ -426,6 +427,14 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 			draw.material_slot = frame.material_slots.size();
 			frame.material_slot_map.insert(material_key, draw.material_slot);
 			frame.material_slots.push_back({ surf->shader, surf->material, surf->material_uniform_set });
+		}
+
+		const RID element_lighting_shader = surf->shader->lighting_version;
+		if (const auto l_slot_itr = frame.ordered_lighting_slots.find(element_lighting_shader); l_slot_itr == -1) {
+			draw.lighting_slot = frame.ordered_lighting_slots.size();
+			frame.ordered_lighting_slots.push_back(element_lighting_shader);
+		} else {
+			draw.lighting_slot = l_slot_itr;
 		}
 
 		// Geometry record of the drawn (surface, LOD), per mesh instance for skinned / blend shape instances.
@@ -593,29 +602,22 @@ void RenderVsDeferredClustered::_deferred_lighting_compute_list(RenderBufferData
 	rd->compute_list_bind_uniform_set(compute_list, p_render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
 
 	struct {
-		uint32_t slot;
-		uint32_t draw_record_count;
-		uint32_t geometry_record_count;
-		uint32_t slot_count;
+		uint32_t light_slot;
+		uint32_t pad[3];
 	} push_constant = {};
-	push_constant.draw_record_count = deferred_frame.draw_records.size();
-	push_constant.geometry_record_count = deferred_frame.geometry_records.size();
-	push_constant.slot_count = sort.slot_count;
 
-	for (uint32_t slot = 0; slot < sort.slot_count; slot++) {
-		const DeferredMaterialSlot &material_slot = deferred_frame.material_slots[slot];
-
-		const RID pipeline = material_slot.material->shader_data->deferred_lighting_pipeline.get_rid();
+	for (uint32_t light_slot = 0, num_slots = deferred_frame.ordered_lighting_slots.size(); light_slot < num_slots; ++light_slot) {
+		const RID pipeline = deferred_frame.ordered_lighting_slots[light_slot];
 		if (pipeline.is_null()) {
 			continue;
 		}
 
 		rd->compute_list_bind_compute_pipeline(compute_list, pipeline);
 
-		push_constant.slot = slot;
+		push_constant.light_slot = light_slot;
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
 
-		rd->compute_list_dispatch_indirect(compute_list, sort.dispatch_args_buffer, slot * RendererRD::VisibilityPreprocessor::DISPATCH_ARGS_STRIDE);
+		rd->compute_list_dispatch_indirect(compute_list, sort.lighting_dispatch_args_buffer, light_slot * RendererRD::VisibilityPreprocessor::DISPATCH_ARGS_STRIDE);
 	}
 
 	rd->compute_list_end();
@@ -1143,8 +1145,8 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 		RD::get_singleton()->draw_command_begin_label("Deferred Shading Preprocessing");
 
 		_fill_deferred_records(rb_data.ptr());
-		visbility_preprocessor->sort_allocate_buffers(rb_data->sort, screen_size, deferred_frame.material_slots.size(), deferred_frame.geometry_records.size());
-		visbility_preprocessor->sort_pixels(rb_data->sort, rb_data->get_visibility_buffer(), rb_data->deferred_records.draw_records, deferred_frame.draw_records.size(), screen_size);
+		visbility_preprocessor->sort_allocate_buffers(rb_data->sort, screen_size, deferred_frame.material_slots.size(), deferred_frame.geometry_records.size(), deferred_frame.ordered_lighting_slots.size());
+		visbility_preprocessor->sort_texturing_pixels(rb_data->sort, rb_data->get_visibility_buffer(), rb_data->deferred_records.draw_records, deferred_frame.draw_records.size(), screen_size);
 
 		RD::get_singleton()->draw_command_end_label();
 	}
@@ -1213,6 +1215,11 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 
 		// Screen space effects working on the G-buffer (SSAO, SSIL/SSR, GI, ...) go here, between the texturing and the
 		// lighting pass: the G-buffer is the only input of the lighting pass.
+
+		RENDER_TIMESTAMP("Deferred Lighting Pixel Sorting");
+		RD::get_singleton()->draw_command_begin_label("Deferred Lighting Pixel Sorting");
+		visbility_preprocessor->sort_lighting_pixels(rb_data->sort, rb_data->get_visibility_buffer(), rb_data->deferred_records.draw_records, deferred_frame.draw_records.size(), screen_size);
+		RD::get_singleton()->draw_command_end_label();
 
 		RD::get_singleton()->draw_command_begin_label("Render Deferred Lighting Pass");
 

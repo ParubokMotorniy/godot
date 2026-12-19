@@ -43,7 +43,7 @@ layout(set = 0, binding = 0, std430) restrict
 slot_counts;
 #endif
 
-#if defined(MODE_COUNT) || defined(MODE_SORT_PIXELS)
+#if defined(MODE_COUNT) || defined(MODE_SORT_PIXELS) || defined(MODE_LIGHT_SORT_PIXELS)
 layout(set = 0, binding = 1) uniform usampler2D visibility_buffer;
 
 layout(set = 0, binding = 2, std430) restrict readonly buffer DrawRecords {
@@ -209,20 +209,18 @@ void main() {
 
 #endif
 
-#ifdef MODE_SORT_PIXELS
-
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-
-//TODO: currently assumes worst-case size: num(geom_records)xnum(slots)
-layout(set = 0, binding = 5, std430) restrict buffer SlotCursors {
-	uint data[];
-}
-slot_cursors;
+#if defined(MODE_SORT_PIXELS) || define(MODE_LIGHT_SORT_PIXELS)
 
 layout(set = 0, binding = 6, std430) restrict writeonly buffer PixelList {
 	uvec2 data[];
 }
 pixel_list;
+
+#endif
+
+#ifdef MODE_SORT_PIXELS
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 void main() {
 	uvec2 pixel = gl_GlobalInvocationID.xy;
@@ -235,8 +233,76 @@ void main() {
 	{
 		uint slot = slot_and_geom.x;
 		uint bin = slot * params.geometry_count + slot_and_geom.y;
-		pixel_list.data[slot_offsets.data[slot] + geometry_offsets.data[bin] + atomicAdd(slot_cursors.data[bin], 1u)] = pixel;
+		pixel_list.data[slot_offsets.data[slot] + atomicAdd(geometry_offsets.data[bin], 1u)] = pixel;
 	}
+}
+
+#endif
+
+#if defined(MODE_LIGHT_DISPATCH_ARGS) || defined(MODE_LIGHT_SORT_PIXELS)
+
+layout(ste = 0, binding = 9, std430) buffer LightSlotCounts
+{
+	uint data[];
+}light_slot_counts;
+
+layout(push_constant) uniform LightSortPushConstant {
+	uint screen_size[2];
+	uint light_slot_count;
+	uint draw_record_count;
+}light_params;
+
+#endif
+
+
+#ifdef MODE_LIGHT_DISPATCH_ARGS
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 10, std430) restrict writeonly buffer DispatchArgs {
+	uint data[];
+}
+dispatch_args;
+
+void main() {
+	uint light_slot = gl_GlobalInvocationID.x;
+	if (light_slot >= params.light_slot_count) {
+		return;
+	}
+
+	dispatch_args.data[light_slot * 3u + 0u] = (light_slot_counts.data[light_slot] + RECONSTRUCT_LOCAL_SIZE - 1u) / RECONSTRUCT_LOCAL_SIZE;
+	dispatch_args.data[light_slot * 3u + 1u] = 1u;
+	dispatch_args.data[light_slot * 3u + 2u] = 1u;
+}
+
+#endif
+
+
+#ifdef MODE_LIGHT_SORT_PIXELS 
+
+uint pixel_light_slot(uvec2 p_pixel) {
+	uvec2 payload = texelFetch(visibility_buffer, ivec2(p_pixel), 0).xy;
+	if (payload.x == 0u) {
+		return uvec2(0xFFFFFFFFu); // Primitive is invalid, and so is the visbuffer entry.
+	}
+	uint group = payload.y >> 16u;
+	if (group >= light_params.draw_record_count) {
+		return uvec2(0xFFFFFFFFu);
+	}
+	uint slot = draw_records.data[group].material_slot;
+
+	uint light_slot = draw_records.data[group].lighting_slot;
+	return light_slot;
+}
+
+void main() {
+	uvec2 pixel = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(pixel, light_params.screen_size))) {
+		return;
+	}
+
+	uint pixel_light_slot = pixel_light_slot(pixel);
+	pixel_list.data[atomicAdd(light_slot_counts.data[pixel_light_slot], 1u)] = pixel;
 }
 
 #endif

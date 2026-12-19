@@ -17,7 +17,7 @@ struct DrawRecord {
 	uint multimesh_offset; // Current-frame offset (in instances) into a double-buffered multimesh buffer.
 	uint flags; // DRAW_FLAG_*.
 	uint instance_count; // Instances drawn by the group (0 marks an entry that is not a group start).
-	uint pad;
+	uint lighting_slot;
 };
 
 #define GEOM_FLAG_INDEXED (1u << 0)

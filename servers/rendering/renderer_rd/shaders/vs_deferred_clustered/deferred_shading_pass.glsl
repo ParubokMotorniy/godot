@@ -74,18 +74,15 @@
 #define DEFERRED_FLAG_BENT_NORMAL (1u << 14)
 #define DEFERRED_FLAG_EXTENDED_MASK (DEFERRED_FLAG_RIM | DEFERRED_FLAG_CLEARCOAT | DEFERRED_FLAG_ANISOTROPY | DEFERRED_FLAG_BACKLIGHT | DEFERRED_FLAG_BENT_NORMAL)
 
-// DEFERRED_LOCAL_SIZE == VisibilityPreprocessor::RECONSTRUCT_LOCAL_SIZE (the sort pass computes the dispatch args with it).
-layout(local_size_x = DEFERRED_LOCAL_SIZE, local_size_y = 1, local_size_z = 1) in;
+#if defined(DEFERRED_PASS_LIGHTING)
 
 layout(push_constant, std430) uniform Params {
-	uint slot; // Material slot of this dispatch.
-	uint draw_record_count;
-	uint geometry_record_count;
-	uint slot_count;
+	uint light_slot;
+	uint pad1;
+	uint pad2;
+	uint pad3;
 }
 params;
-
-#if defined(DEFERRED_PASS_LIGHTING)
 
 // The lighting features (DIFFUSE_*, SPECULAR_*, SHADOWS_DISABLED, AMBIENT_LIGHT_DISABLED, SPECULAR_OCCLUSION_DISABLED,
 // NORMAL_MAP_USED, BENT_NORMAL_MAP_USED, LIGHT_RIM_USED, LIGHT_CLEARCOAT_USED, LIGHT_ANISOTROPY_USED, LIGHT_BACKLIGHT_USED)
@@ -103,6 +100,17 @@ params;
 #define OUTPUT_IS_MULTIVIEW false
 
 #define inv_projection_matrix scene_data.inv_projection_matrix
+
+// DEFERRED_LOCAL_SIZE == VisibilityPreprocessor::RECONSTRUCT_LOCAL_SIZE (the sort pass computes the dispatch args with it).
+layout(local_size_x = DEFERRED_LOCAL_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform Params {
+	uint slot; // Material slot of this dispatch.
+	uint draw_record_count;
+	uint geometry_record_count;
+	uint slot_count;
+}
+params;
 
 // DISCARD in the material is resolved by the visibility pass
 #define discard
@@ -148,6 +156,10 @@ layout(rgba8, set = 1, binding = 30) uniform restrict writeonly image2D normal_o
 layout(rgba8, set = 1, binding = 31) uniform restrict writeonly image2D orm_output;
 layout(rgba32ui, set = 1, binding = 32) uniform restrict writeonly uimage2D extended_output;
 layout(r32ui, set = 1, binding = 33) uniform restrict writeonly uimage2D flags_output;
+layout(ste = 1, binding = 34, std430) writeonly buffer LightingSlotCounts
+{
+	uint data[];
+}light_slot_counts;
 #else
 layout(rgba16f, set = 1, binding = 29) uniform restrict readonly image2D albedo_gbuffer;
 layout(rgba8, set = 1, binding = 30) uniform restrict readonly image2D normal_gbuffer;
@@ -155,6 +167,14 @@ layout(rgba8, set = 1, binding = 31) uniform restrict readonly image2D orm_gbuff
 layout(rgba32ui, set = 1, binding = 32) uniform restrict readonly uimage2D extended_gbuffer;
 layout(r32ui, set = 1, binding = 33) uniform restrict readonly uimage2D flags_gbuffer;
 layout(set = 1, binding = 34) uniform texture2D depth_gbuffer;
+layout(set = 1, binding = 23, std430) restrict readonly buffer LightSlotCounts {
+	uint data[];
+}
+light_slot_counts;
+layout(set = 1, binding = 24, std430) restrict readonly buffer LightSlotOffsets {
+	uint data[];
+}
+light_slot_offsets;
 #endif
 
 // Rare per-material lighting params
@@ -1172,6 +1192,8 @@ void main() {
 		#endif //MODE_UNSHADED
 
 			imageStore(flags_output, ivec2(pixel), uvec4(lighting_flags));
+			
+			atomicAdd(light_slot_counts.data[draw.lighting_slot], 1u);
 		}
 	}
 }
@@ -1291,10 +1313,10 @@ vec3 deferred_geometric_normal(ivec2 p_pixel, float p_depth, vec3 p_vertex, vec3
 
 void main() {
 	uint local = gl_GlobalInvocationID.x;
-	if (local >= slot_counts.data[params.slot]) {
+	if (local >= light_slot_counts.data[params.light_slot]) {
 		return;
 	}
-	uint list_index = slot_offsets.data[params.slot] + local;
+	uint list_index = light_slot_offsets.data[params.light_slot] + local;
 
 	uvec2 pixel = pixel_list.data[list_index];
 

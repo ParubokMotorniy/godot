@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/templates/hash_map.h"
+#include "core/templates/local_vector.h"
 #include "core/templates/paged_allocator.h"
 #include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
@@ -370,7 +371,7 @@ private:
 		uint32_t multimesh_offset; // Current frame, in instances.
 		uint32_t flags; // INSTANCE_DATA_FLAG_MULTIMESH* bits of the owner.
 		uint32_t instance_count; // 0 = not a group start.
-		uint32_t pad;
+		uint32_t lighting_slot;
 	};
 	static_assert(sizeof(DeferredDrawRecord) == 32);
 
@@ -428,6 +429,7 @@ private:
 		LocalVector<DeferredDrawRecord> draw_records; // Indexed by opaque element (only group starts are filled).
 		LocalVector<DeferredGeometryRecord> geometry_records;
 		LocalVector<DeferredMaterialSlot> material_slots;
+		LocalVector<RID> ordered_lighting_slots;
 		HashMap<DeferredMaterialKey, uint32_t, DeferredMaterialKey> material_slot_map;
 		HashMap<DeferredGeometryKey, uint32_t, DeferredGeometryKey> geometry_map;
 		LocalVector<RID> bda_read_buffers; // Buffers written on the GPU (skinning, multimesh updates) and read by the deferred pass through BDA (invisible to render graph).

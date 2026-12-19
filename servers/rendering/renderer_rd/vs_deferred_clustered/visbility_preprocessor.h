@@ -25,19 +25,26 @@ public:
 		RID slot_offsets_buffer;
 		RID geom_counts_buffer;
 		RID geom_offsets_buffer;
-		RID slot_cursors_buffer;
 		RID dispatch_args_buffer;
 		RID pixel_list_buffer;
+		RID lighting_slot_buffer;
+		RID lighting_dispatch_args_buffer;
+
+		uint32_t pixel_capacity = 0;
+
 		uint32_t slot_capacity = 0;
 		uint32_t geom_capacity = 0;
-		uint32_t pixel_capacity = 0;
+		uint32_t lighting_slot_capacity = 0;
+
 		uint32_t slot_count = 0;
 		uint32_t geom_count = 0;
+		uint32_t lighting_slot_count = 0; 
 	};
 
-	void sort_allocate_buffers(SortBuffers &p_buffers, const Size2i &p_size, uint32_t p_slot_count, uint32_t geom_rec_count);
+	void sort_allocate_buffers(SortBuffers &p_buffers, const Size2i &p_size, uint32_t p_slot_count, uint32_t geom_rec_count, uint32_t p_light_slot_count);
 	static void sort_free_buffers(SortBuffers &p_buffers);
-	void sort_pixels(const SortBuffers &p_buffers, RID p_visibility_buffer, RID p_draw_records, uint32_t p_draw_record_count, const Size2i &p_size);
+	void sort_texturing_pixels(const SortBuffers &p_buffers, RID p_visibility_buffer, RID p_draw_records, uint32_t p_draw_record_count, const Size2i &p_size);
+	void sort_lighting_pixels(const SortBuffers &p_buffers, RID p_visibility_buffer, RID p_draw_records, uint32_t p_draw_record_count, const Size2i &p_size);
 
 	// Work group size of the deferred shading kernel, one thread per pixel list entry.
 	static constexpr uint32_t RECONSTRUCT_LOCAL_SIZE = 64;
@@ -51,6 +58,8 @@ private:
 		SORT_MODE_PREFIX_SUM,
 		SORT_MODE_SORT_PIXELS,
 		SORT_MODE_PREFIX_SUM_GEOM,
+		SORT_MODE_LIGHT_DISPATCH_ARGS,
+		SORT_MODE_LIGHT_SORT_PIXELS,
 		SORT_MODE_MAX
 	};
 
@@ -60,6 +69,12 @@ private:
 		uint32_t draw_record_count;
 		uint32_t geometry_count;
 		uint32_t pad[3];
+	};
+
+	struct LightSortPushConstant {
+		uint32_t screen_size[2];
+		uint32_t draw_record_count;
+		uint32_t light_slot_count;
 	};
 
 	struct SortPass {

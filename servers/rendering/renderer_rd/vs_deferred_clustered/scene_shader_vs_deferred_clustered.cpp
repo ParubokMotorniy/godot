@@ -128,6 +128,7 @@ void SceneShaderVsDeferredClustered::ShaderData::set_code(const String &p_code) 
 	if (err != OK) {
 		pipeline_hash_map.clear_pipelines();
 		deferred_texturing_pipeline.free();
+		deferred_lighting_pipeline.free();
 
 		if (forward_version.is_valid()) {
 			SceneShaderVsDeferredClustered::singleton->shader.version_free(forward_version);
@@ -136,6 +137,10 @@ void SceneShaderVsDeferredClustered::ShaderData::set_code(const String &p_code) 
 		if (texturing_version.is_valid()) {
 			SceneShaderVsDeferredClustered::singleton->deferred_scene_shader.get_texturing_shader()->version_free(texturing_version);
 			texturing_version = RID();
+		}
+		if (lighting_version.is_valid()) {
+			SceneShaderVsDeferredClustered::singleton->deferred_scene_shader.get_lighting_shader()->version_free(lighting_version);
+			lighting_version = RID();
 		}
 		ERR_FAIL_MSG("Shader compilation failed.");
 	}

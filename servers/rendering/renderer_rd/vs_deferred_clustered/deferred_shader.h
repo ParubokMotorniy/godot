@@ -30,8 +30,8 @@ private:
 	RID texturing_shader_version;
 	RID texturing_shader_rd;
 
-	// Lighting pass: same template with DEFERRED_PASS_LIGHTING, material independent, a single version without material code.
-	// e.g. one dispatch of lighting uber shader
+	// Lighting pass: same template with DEFERRED_PASS_LIGHTING, one version per material shader for its feature defines
+	// (no user code in it). This one has none and only provides the uniform set layouts.
 	DeferredShadingPassShaderRD lighting_shader;
 	RID lighting_version;
 	RID lighting_shader_rd;

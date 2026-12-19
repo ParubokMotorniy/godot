@@ -5,17 +5,23 @@
 #VERSION_DEFINES
 
 // Classifies the pixels of the visibility buffer by material slot, slot(pixel) = draw_records[payload.y >> 16].material_slot.
-// Variants (VisibilityPreprocessor::SortMode), must be run in this order, each in its own compute list:
+// Variants (DeferredShadingPreprocessor::SortMode), must be run in this order, each in its own compute list:
 //   MODE_COUNT:          one thread per pixel, slot_counts[slot] += 1 for every covered pixel.
 //   MODE_DISPATCH_ARGS:  one thread per slot, dispatch_args[slot] = { ceil(count / RECONSTRUCT_LOCAL_SIZE), 1, 1 }.
 //   MODE_PREFIX_SUM:     a single workgroup, slot_offsets = exclusive prefix sum of slot_counts.
 //   MODE_PREFIX_SUM_GEOM: one thread per slot, geometry_offsets[bin] = exclusive prefix sum of the slot's geometry_counts,
 //                        relative to the slot's range. bin = slot * geometry_count + geometry_idx.
 //   MODE_SORT_PIXELS:    one thread per pixel, writes the pixel into
-//                        pixel_list[slot_offsets[slot] + geometry_offsets[bin] + cursor[bin]], so that a slot's range
-//                        consists of contiguous runs of one geometry record each (no padding between runs at the moment).
-// slot_counts and slot_offsets stay valid afterwards: the deferred shading pass reads them.
-// RECONSTRUCT_LOCAL_SIZE comes from VisibilityPreprocessor::RECONSTRUCT_LOCAL_SIZE.
+//                        pixel_list[slot_offsets[slot] + geometry_offsets[bin]++], so that a slot's range consists of
+//                        contiguous runs of one geometry record each (no padding between runs at the moment).
+// slot_counts and slot_offsets stay valid afterwards: the texturing pass reads them.
+//
+// The texturing pass also counts the shaded pixels per lighting slot (draw_records[..].lighting_slot). The pixel list
+// is then rebuilt for the lighting pass, binned by lighting slot:
+//   MODE_DISPATCH_ARGS, MODE_PREFIX_SUM: as above, with the lighting slot buffers bound to the same bindings.
+//   MODE_LIGHTING_SORT_PIXELS: one thread per pixel, writes the shaded ones into their slot's range. The counts are
+//                        cleared before and reused as cursors: afterwards they hold the counted values again.
+// RECONSTRUCT_LOCAL_SIZE comes from DeferredShadingPreprocessor::RECONSTRUCT_LOCAL_SIZE.
 
 //TODO: figure out if I need to account for triangle clipping against NDC frustrum
 
@@ -32,9 +38,9 @@ layout(push_constant, std430) uniform Params {
 }
 params;
 
-#if defined(MODE_COUNT) || defined(MODE_DISPATCH_ARGS) || defined(MODE_PREFIX_SUM)
+#if defined(MODE_COUNT) || defined(MODE_DISPATCH_ARGS) || defined(MODE_PREFIX_SUM) || defined(MODE_LIGHTING_SORT_PIXELS)
 layout(set = 0, binding = 0, std430) restrict
-#if !defined(MODE_COUNT)
+#if !defined(MODE_COUNT) && !defined(MODE_LIGHTING_SORT_PIXELS)
 		readonly
 #endif
 		buffer SlotCounts {
@@ -43,7 +49,7 @@ layout(set = 0, binding = 0, std430) restrict
 slot_counts;
 #endif
 
-#if defined(MODE_COUNT) || defined(MODE_SORT_PIXELS) || defined(MODE_LIGHT_SORT_PIXELS)
+#if defined(MODE_COUNT) || defined(MODE_SORT_PIXELS) || defined(MODE_LIGHTING_SORT_PIXELS)
 layout(set = 0, binding = 1) uniform usampler2D visibility_buffer;
 
 layout(set = 0, binding = 2, std430) restrict readonly buffer DrawRecords {
@@ -72,9 +78,9 @@ uvec2 pixel_slot_and_geom(uvec2 p_pixel) {
 }
 #endif
 
-#if defined(MODE_PREFIX_SUM) || defined(MODE_SORT_PIXELS)
+#if defined(MODE_PREFIX_SUM) || defined(MODE_SORT_PIXELS) || defined(MODE_LIGHTING_SORT_PIXELS)
 layout(set = 0, binding = 4, std430) restrict
-#if defined(MODE_SORT_PIXELS)
+#if defined(MODE_SORT_PIXELS) || defined(MODE_LIGHTING_SORT_PIXELS)
 		readonly
 #endif
 		buffer SlotOffsets {
@@ -99,9 +105,7 @@ geometry_counts;
 //TODO: currently assumes worst-case size: num(geom_records)xnum(slots)
 #if defined(MODE_PREFIX_SUM_GEOM) || defined(MODE_SORT_PIXELS)
 layout(set = 0, binding = 8, std430) restrict
-#if defined(MODE_SORT_PIXELS)
-		readonly
-#else
+#if defined(MODE_PREFIX_SUM_GEOM)
 		writeonly
 #endif
 		buffer GeometryOffsets {
@@ -209,7 +213,7 @@ void main() {
 
 #endif
 
-#if defined(MODE_SORT_PIXELS) || define(MODE_LIGHT_SORT_PIXELS)
+#if defined(MODE_SORT_PIXELS) || defined(MODE_LIGHTING_SORT_PIXELS)
 
 layout(set = 0, binding = 6, std430) restrict writeonly buffer PixelList {
 	uvec2 data[];
@@ -239,70 +243,27 @@ void main() {
 
 #endif
 
-#if defined(MODE_LIGHT_DISPATCH_ARGS) || defined(MODE_LIGHT_SORT_PIXELS)
+#ifdef MODE_LIGHTING_SORT_PIXELS
 
-layout(ste = 0, binding = 9, std430) buffer LightSlotCounts
-{
-	uint data[];
-}light_slot_counts;
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(push_constant) uniform LightSortPushConstant {
-	uint screen_size[2];
-	uint light_slot_count;
-	uint draw_record_count;
-}light_params;
-
-#endif
-
-
-#ifdef MODE_LIGHT_DISPATCH_ARGS
-
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-
-layout(set = 0, binding = 10, std430) restrict writeonly buffer DispatchArgs {
-	uint data[];
-}
-dispatch_args;
-
-void main() {
-	uint light_slot = gl_GlobalInvocationID.x;
-	if (light_slot >= params.light_slot_count) {
-		return;
-	}
-
-	dispatch_args.data[light_slot * 3u + 0u] = (light_slot_counts.data[light_slot] + RECONSTRUCT_LOCAL_SIZE - 1u) / RECONSTRUCT_LOCAL_SIZE;
-	dispatch_args.data[light_slot * 3u + 1u] = 1u;
-	dispatch_args.data[light_slot * 3u + 2u] = 1u;
-}
-
-#endif
-
-
-#ifdef MODE_LIGHT_SORT_PIXELS 
-
-uint pixel_light_slot(uvec2 p_pixel) {
-	uvec2 payload = texelFetch(visibility_buffer, ivec2(p_pixel), 0).xy;
-	if (payload.x == 0u) {
-		return uvec2(0xFFFFFFFFu); // Primitive is invalid, and so is the visbuffer entry.
-	}
-	uint group = payload.y >> 16u;
-	if (group >= light_params.draw_record_count) {
-		return uvec2(0xFFFFFFFFu);
-	}
-	uint slot = draw_records.data[group].material_slot;
-
-	uint light_slot = draw_records.data[group].lighting_slot;
-	return light_slot;
-}
+layout(r32ui, set = 0, binding = 9) uniform restrict readonly uimage2D flags_gbuffer;
 
 void main() {
 	uvec2 pixel = gl_GlobalInvocationID.xy;
-	if (any(greaterThanEqual(pixel, light_params.screen_size))) {
+	if (any(greaterThanEqual(pixel, params.screen_size))) {
 		return;
 	}
 
-	uint pixel_light_slot = pixel_light_slot(pixel);
-	pixel_list.data[atomicAdd(light_slot_counts.data[pixel_light_slot], 1u)] = pixel;
+	// Same predicate as the count in the texturing pass: exactly one list entry per counted pixel.
+	if ((imageLoad(flags_gbuffer, ivec2(pixel)).r & DEFERRED_FLAG_SHADED) == 0u) {
+		return;
+	}
+
+	// A shaded pixel has a valid visibility buffer entry, the texturing pass has resolved it.
+	uint group = texelFetch(visibility_buffer, ivec2(pixel), 0).y >> 16u;
+	uint lighting_slot = draw_records.data[group].lighting_slot;
+	pixel_list.data[slot_offsets.data[lighting_slot] + atomicAdd(slot_counts.data[lighting_slot], 1u)] = pixel;
 }
 
 #endif

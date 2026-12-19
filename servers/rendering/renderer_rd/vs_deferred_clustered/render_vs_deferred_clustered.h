@@ -42,7 +42,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/vs_deferred_clustered/deferred_shader.h"
 #include "servers/rendering/renderer_rd/vs_deferred_clustered/scene_shader_vs_deferred_clustered.h"
-#include "servers/rendering/renderer_rd/vs_deferred_clustered/visbility_preprocessor.h"
+#include "servers/rendering/renderer_rd/vs_deferred_clustered/deferred_shading_preprocessor.h"
 
 #define RB_SCOPE_VS_DEFERRED_CLUSTERED SNAME("vs_deferred_clustered")
 
@@ -61,7 +61,7 @@ namespace RendererSceneRenderImplementation {
  *
  * Frame (see _render_scene()):
  *   1. visibility pass (raster, R32G32_UINT visibility buffer: (primitive id + 1) << 1 | front facing, draw group << 16 | instance in draw),
- *      followed by the sort pass (compute, VisibilityPreprocessor: pixels binned by material slot),
+ *      followed by the sort pass (compute, DeferredShadingPreprocessor: pixels binned by material slot),
  *   2. shadow passes (directional atlas, positional atlas, cubemap + DP),
  *   4. light/cluster setup,
  *   5. deferred shading pass (compute, one indirect dispatch per material slot, writes the opaque pixels of the
@@ -107,7 +107,7 @@ public:
 
 	public:
 		ClusterBuilderRD *cluster_builder = nullptr;
-		RendererRD::VisibilityPreprocessor::SortBuffers sort;
+		RendererRD::DeferredShadingPreprocessor::SortBuffers sort;
 
 		// GPU copies of the per-frame deferred records (see _fill_deferred_records()).
 		struct DeferredRecordBuffers {
@@ -429,7 +429,7 @@ private:
 		LocalVector<DeferredDrawRecord> draw_records; // Indexed by opaque element (only group starts are filled).
 		LocalVector<DeferredGeometryRecord> geometry_records;
 		LocalVector<DeferredMaterialSlot> material_slots;
-		LocalVector<RID> ordered_lighting_slots;
+		LocalVector<SceneShaderVsDeferredClustered::ShaderData *> ordered_lighting_slots; // Lighting slot -> shader whose lighting pipeline shades it.
 		HashMap<DeferredMaterialKey, uint32_t, DeferredMaterialKey> material_slot_map;
 		HashMap<DeferredGeometryKey, uint32_t, DeferredGeometryKey> geometry_map;
 		LocalVector<RID> bda_read_buffers; // Buffers written on the GPU (skinning, multimesh updates) and read by the deferred pass through BDA (invisible to render graph).
@@ -611,7 +611,7 @@ private:
 	void _render_shadows(RenderDataRD *p_render_data);
 	void _setup_lights(RenderDataRD *p_render_data);
 
-	RendererRD::VisibilityPreprocessor *visbility_preprocessor = nullptr;
+	RendererRD::DeferredShadingPreprocessor *deferred_shading_preprocessor = nullptr;
 
 protected:
 	/* setup */

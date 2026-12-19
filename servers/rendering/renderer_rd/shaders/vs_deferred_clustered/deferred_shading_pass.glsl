@@ -8,8 +8,9 @@
 // - DEFERRED_PASS_TEXTURING: dispatched once per material slot (indirect, args from the sort pass), one thread per
 //   pixel of the slot's range in the pixel list. Runs the material (vertex() on the 3 corners, interpolation,
 //   fragment()) and writes the G-buffer, plus the colour the lighting adds onto into color_output.
-// - DEFERRED_PASS_LIGHTING: material independent, one thread per pixel over the whole screen. Lights the pixels
-//   flagged as shaded in the G-buffer and adds the result onto color_output.
+// - DEFERRED_PASS_LIGHTING: dispatched once per lighting slot, i.e. per shader (indirect), one thread per pixel of the
+//   slot's range in the pixel list, which by then holds only the shaded pixels, rebinned by lighting slot.
+//   Adds the lighting onto color_output.
 //
 // The G-buffer is the only contract between the two passes (screen space effects will run in between):
 //   albedo   (29, rgba16f):     rgb = albedo, a = 1.0 shaded / 0.0 unshaded or empty (not read by the lighting pass).
@@ -30,7 +31,7 @@
 // Empty pixels: flags 0, the rest as cleared (all zero), color_output is not touched for them.
 //
 // Flag word (one channel so that a later classification pass can bin pixels by it):
-//   bit 0      SHADED                     lit by the lighting pass
+//   bit 0      SHADED                     lit by the lighting pass (DEFERRED_FLAG_SHADED, in deferred_records_inc.glsl)
 //   bit 1      UNSHADED                   color_output already holds the final colour
 //   bits 2-3   DIFFUSE_*                  diffuse render mode (lambert, lambert_wrap, burley, toon)
 //   bits 4-5   SPECULAR_*                 specular render mode (schlick_ggx, toon, disabled)
@@ -52,7 +53,6 @@
 #include "deferred_records_inc.glsl"
 #include "scene_vs_deferred_clustered_inc.glsl"
 
-#define DEFERRED_FLAG_SHADED (1u << 0)
 #define DEFERRED_FLAG_UNSHADED (1u << 1)
 #define DEFERRED_FLAG_DIFFUSE_MASK (3u << 2)
 #define DEFERRED_FLAG_DIFFUSE_LAMBERT (0u << 2)
@@ -74,10 +74,13 @@
 #define DEFERRED_FLAG_BENT_NORMAL (1u << 14)
 #define DEFERRED_FLAG_EXTENDED_MASK (DEFERRED_FLAG_RIM | DEFERRED_FLAG_CLEARCOAT | DEFERRED_FLAG_ANISOTROPY | DEFERRED_FLAG_BACKLIGHT | DEFERRED_FLAG_BENT_NORMAL)
 
+// DEFERRED_LOCAL_SIZE == DeferredShadingPreprocessor::RECONSTRUCT_LOCAL_SIZE (the sort pass computes the dispatch args with it).
+layout(local_size_x = DEFERRED_LOCAL_SIZE, local_size_y = 1, local_size_z = 1) in;
+
 #if defined(DEFERRED_PASS_LIGHTING)
 
 layout(push_constant, std430) uniform Params {
-	uint light_slot;
+	uint lighting_slot;
 	uint pad1;
 	uint pad2;
 	uint pad3;
@@ -101,9 +104,6 @@ params;
 
 #define inv_projection_matrix scene_data.inv_projection_matrix
 
-// DEFERRED_LOCAL_SIZE == VisibilityPreprocessor::RECONSTRUCT_LOCAL_SIZE (the sort pass computes the dispatch args with it).
-layout(local_size_x = DEFERRED_LOCAL_SIZE, local_size_y = 1, local_size_z = 1) in;
-
 layout(push_constant, std430) uniform Params {
 	uint slot; // Material slot of this dispatch.
 	uint draw_record_count;
@@ -121,6 +121,7 @@ params;
 
 layout(set = 1, binding = 22) uniform utexture2D visibility_buffer;
 
+#if defined(DEFERRED_PASS_TEXTURING)
 layout(set = 1, binding = 23, std430) restrict readonly buffer SlotCounts {
 	uint data[];
 }
@@ -130,6 +131,7 @@ layout(set = 1, binding = 24, std430) restrict readonly buffer SlotOffsets {
 	uint data[];
 }
 slot_offsets;
+#endif
 
 layout(set = 1, binding = 25, std430) restrict readonly buffer PixelList {
 	uvec2 data[];
@@ -156,10 +158,11 @@ layout(rgba8, set = 1, binding = 30) uniform restrict writeonly image2D normal_o
 layout(rgba8, set = 1, binding = 31) uniform restrict writeonly image2D orm_output;
 layout(rgba32ui, set = 1, binding = 32) uniform restrict writeonly uimage2D extended_output;
 layout(r32ui, set = 1, binding = 33) uniform restrict writeonly uimage2D flags_output;
-layout(ste = 1, binding = 34, std430) writeonly buffer LightingSlotCounts
-{
+// Shaded pixels per lighting slot, the input of the lighting pixel sort.
+layout(set = 1, binding = 35, std430) restrict buffer LightingSlotCounts {
 	uint data[];
-}light_slot_counts;
+}
+lighting_slot_counts;
 #else
 layout(rgba16f, set = 1, binding = 29) uniform restrict readonly image2D albedo_gbuffer;
 layout(rgba8, set = 1, binding = 30) uniform restrict readonly image2D normal_gbuffer;
@@ -167,14 +170,14 @@ layout(rgba8, set = 1, binding = 31) uniform restrict readonly image2D orm_gbuff
 layout(rgba32ui, set = 1, binding = 32) uniform restrict readonly uimage2D extended_gbuffer;
 layout(r32ui, set = 1, binding = 33) uniform restrict readonly uimage2D flags_gbuffer;
 layout(set = 1, binding = 34) uniform texture2D depth_gbuffer;
-layout(set = 1, binding = 23, std430) restrict readonly buffer LightSlotCounts {
+layout(set = 1, binding = 35, std430) restrict readonly buffer LightingSlotCounts {
 	uint data[];
 }
-light_slot_counts;
-layout(set = 1, binding = 24, std430) restrict readonly buffer LightSlotOffsets {
+lighting_slot_counts;
+layout(set = 1, binding = 36, std430) restrict readonly buffer LightingSlotOffsets {
 	uint data[];
 }
-light_slot_offsets;
+lighting_slot_offsets;
 #endif
 
 // Rare per-material lighting params
@@ -1192,8 +1195,11 @@ void main() {
 		#endif //MODE_UNSHADED
 
 			imageStore(flags_output, ivec2(pixel), uvec4(lighting_flags));
-			
-			atomicAdd(light_slot_counts.data[draw.lighting_slot], 1u);
+
+		#ifndef MODE_UNSHADED
+			// Must match the predicate of the lighting pixel sort (DEFERRED_FLAG_SHADED).
+			atomicAdd(lighting_slot_counts.data[draw.lighting_slot], 1u);
+		#endif
 		}
 	}
 }
@@ -1313,18 +1319,13 @@ vec3 deferred_geometric_normal(ivec2 p_pixel, float p_depth, vec3 p_vertex, vec3
 
 void main() {
 	uint local = gl_GlobalInvocationID.x;
-	if (local >= light_slot_counts.data[params.light_slot]) {
+	if (local >= lighting_slot_counts.data[params.lighting_slot]) {
 		return;
 	}
-	uint list_index = light_slot_offsets.data[params.light_slot] + local;
+	uint list_index = lighting_slot_offsets.data[params.lighting_slot] + local;
 
 	uvec2 pixel = pixel_list.data[list_index];
 
-	//TODO; optimize this read: why rea anything if the disaptch can be avoided in the first place
-	uint lighting_flags = imageLoad(flags_gbuffer, ivec2(pixel)).r;
-	if ((lighting_flags & DEFERRED_FLAG_SHADED) == 0u) {
-		return; // Empty or unshaded: color_output already holds the final colour.
-	}
 	vec4 albedo_sample = imageLoad(albedo_gbuffer, ivec2(pixel));
 	vec4 normal_sample = imageLoad(normal_gbuffer, ivec2(pixel));
 	vec4 orm_sample = imageLoad(orm_gbuffer, ivec2(pixel));

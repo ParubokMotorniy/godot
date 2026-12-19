@@ -106,7 +106,7 @@ void RenderVsDeferredClustered::RenderBufferDataVsDeferredClustered::free_data()
 		render_buffers->clear_context(RB_SCOPE_SSDS);
 	}
 
-	RendererRD::VisibilityPreprocessor::sort_free_buffers(sort);
+	RendererRD::DeferredShadingPreprocessor::sort_free_buffers(sort);
 
 	RID *record_rids[] = { &deferred_records.draw_records, &deferred_records.geometry_records };
 	for (RID *rid : record_rids) {
@@ -429,12 +429,12 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 			frame.material_slots.push_back({ surf->shader, surf->material, surf->material_uniform_set });
 		}
 
-		const RID element_lighting_shader = surf->shader->lighting_version;
-		if (const auto l_slot_itr = frame.ordered_lighting_slots.find(element_lighting_shader); l_slot_itr == -1) {
+		// Lighting slot: unique shader, materials sharing it are lit by one dispatch.
+		if (const int64_t lighting_slot = frame.ordered_lighting_slots.find(surf->shader); lighting_slot == -1) {
 			draw.lighting_slot = frame.ordered_lighting_slots.size();
-			frame.ordered_lighting_slots.push_back(element_lighting_shader);
+			frame.ordered_lighting_slots.push_back(surf->shader);
 		} else {
-			draw.lighting_slot = l_slot_itr;
+			draw.lighting_slot = lighting_slot;
 		}
 
 		// Geometry record of the drawn (surface, LOD), per mesh instance for skinned / blend shape instances.
@@ -539,7 +539,7 @@ void RenderVsDeferredClustered::_fill_deferred_records(RenderBufferDataVsDeferre
 }
 
 void RenderVsDeferredClustered::_deferred_compute_list(RenderBufferDataVsDeferredClustered *p_rb_data, RID p_render_pass_uniform_set) {
-	const RendererRD::VisibilityPreprocessor::SortBuffers &sort = p_rb_data->sort;
+	const RendererRD::DeferredShadingPreprocessor::SortBuffers &sort = p_rb_data->sort;
 	if (sort.slot_count == 0) {
 		return;
 	}
@@ -585,14 +585,14 @@ void RenderVsDeferredClustered::_deferred_compute_list(RenderBufferDataVsDeferre
 
 		push_constant.slot = slot;
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-		rd->compute_list_dispatch_indirect(compute_list, sort.dispatch_args_buffer, slot * RendererRD::VisibilityPreprocessor::DISPATCH_ARGS_STRIDE);
+		rd->compute_list_dispatch_indirect(compute_list, sort.dispatch_args_buffer, slot * RendererRD::DeferredShadingPreprocessor::DISPATCH_ARGS_STRIDE);
 	}
 
 	rd->compute_list_end();
 }
 
 void RenderVsDeferredClustered::_deferred_lighting_compute_list(RenderBufferDataVsDeferredClustered *p_rb_data, const Size2i &p_screen_size, RID p_render_pass_uniform_set) {
-	const RendererRD::VisibilityPreprocessor::SortBuffers &sort = p_rb_data->sort;
+	const RendererRD::DeferredShadingPreprocessor::SortBuffers &sort = p_rb_data->sort;
 	RenderingDevice *rd = RD::get_singleton();
 
 	RENDER_TIMESTAMP("Run Deferred Lighting");
@@ -602,22 +602,22 @@ void RenderVsDeferredClustered::_deferred_lighting_compute_list(RenderBufferData
 	rd->compute_list_bind_uniform_set(compute_list, p_render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
 
 	struct {
-		uint32_t light_slot;
+		uint32_t lighting_slot;
 		uint32_t pad[3];
 	} push_constant = {};
 
-	for (uint32_t light_slot = 0, num_slots = deferred_frame.ordered_lighting_slots.size(); light_slot < num_slots; ++light_slot) {
-		const RID pipeline = deferred_frame.ordered_lighting_slots[light_slot];
+	for (uint32_t lighting_slot = 0; lighting_slot < sort.lighting_slot_count; lighting_slot++) {
+		const RID pipeline = deferred_frame.ordered_lighting_slots[lighting_slot]->deferred_lighting_pipeline.get_rid();
 		if (pipeline.is_null()) {
 			continue;
 		}
 
 		rd->compute_list_bind_compute_pipeline(compute_list, pipeline);
 
-		push_constant.light_slot = light_slot;
+		push_constant.lighting_slot = lighting_slot;
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
 
-		rd->compute_list_dispatch_indirect(compute_list, sort.lighting_dispatch_args_buffer, light_slot * RendererRD::VisibilityPreprocessor::DISPATCH_ARGS_STRIDE);
+		rd->compute_list_dispatch_indirect(compute_list, sort.lighting_dispatch_args_buffer, lighting_slot * RendererRD::DeferredShadingPreprocessor::DISPATCH_ARGS_STRIDE);
 	}
 
 	rd->compute_list_end();
@@ -1145,8 +1145,8 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 		RD::get_singleton()->draw_command_begin_label("Deferred Shading Preprocessing");
 
 		_fill_deferred_records(rb_data.ptr());
-		visbility_preprocessor->sort_allocate_buffers(rb_data->sort, screen_size, deferred_frame.material_slots.size(), deferred_frame.geometry_records.size(), deferred_frame.ordered_lighting_slots.size());
-		visbility_preprocessor->sort_texturing_pixels(rb_data->sort, rb_data->get_visibility_buffer(), rb_data->deferred_records.draw_records, deferred_frame.draw_records.size(), screen_size);
+		deferred_shading_preprocessor->sort_allocate_buffers(rb_data->sort, screen_size, deferred_frame.material_slots.size(), deferred_frame.geometry_records.size(), deferred_frame.ordered_lighting_slots.size());
+		deferred_shading_preprocessor->sort_texturing_pixels(rb_data->sort, rb_data->get_visibility_buffer(), rb_data->deferred_records.draw_records, deferred_frame.draw_records.size(), screen_size);
 
 		RD::get_singleton()->draw_command_end_label();
 	}
@@ -1218,7 +1218,7 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 
 		RENDER_TIMESTAMP("Deferred Lighting Pixel Sorting");
 		RD::get_singleton()->draw_command_begin_label("Deferred Lighting Pixel Sorting");
-		visbility_preprocessor->sort_lighting_pixels(rb_data->sort, rb_data->get_visibility_buffer(), rb_data->deferred_records.draw_records, deferred_frame.draw_records.size(), screen_size);
+		deferred_shading_preprocessor->sort_lighting_pixels(rb_data->sort, rb_data->get_visibility_buffer(), rb_data->deferred_records.draw_records, rb_data->get_dr_flags(), screen_size);
 		RD::get_singleton()->draw_command_end_label();
 
 		RD::get_singleton()->draw_command_begin_label("Render Deferred Lighting Pass");
@@ -1664,6 +1664,9 @@ RID RenderVsDeferredClustered::_setup_deferred_shading_uniform_set(const RenderB
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, p_rb_data->get_dr_extended()));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 33, p_rb_data->get_dr_flags()));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 34, p_rb_data->get_depth_texture()));
+	// Each pass picks the bindings its shader declares, hence no binding number is reused between them.
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 35, p_rb_data->sort.lighting_slot_counts_buffer));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 36, p_rb_data->sort.lighting_slot_offsets_buffer));
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(p_shader, RENDER_PASS_UNIFORM_SET, uniforms);
 }
@@ -2030,13 +2033,13 @@ RenderVsDeferredClustered::RenderVsDeferredClustered() {
 	_create_lut(best_fit_normal, RD::DATA_FORMAT_R8_UNORM, 1024);
 	_create_lut(dfg_lut, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, 128);
 
-	visbility_preprocessor = memnew(RendererRD::VisibilityPreprocessor);
+	deferred_shading_preprocessor = memnew(RendererRD::DeferredShadingPreprocessor);
 }
 
 RenderVsDeferredClustered::~RenderVsDeferredClustered() {
-	if (visbility_preprocessor != nullptr) {
-		memdelete(visbility_preprocessor);
-		visbility_preprocessor = nullptr;
+	if (deferred_shading_preprocessor != nullptr) {
+		memdelete(deferred_shading_preprocessor);
+		deferred_shading_preprocessor = nullptr;
 	}
 
 	RSG::light_storage->directional_shadow_atlas_set_size(0);

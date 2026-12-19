@@ -8,7 +8,7 @@ using namespace RendererSceneRenderImplementation;
 bool DeferredShader::init(const String &p_defines) {
 	Vector<uint64_t> dynamic_buffers;
 	dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(RenderVsDeferredClustered::RENDER_PASS_UNIFORM_SET, 2));
-	const String defines = p_defines + "\n#define DEFERRED_LOCAL_SIZE " + itos(RendererRD::VisibilityPreprocessor::RECONSTRUCT_LOCAL_SIZE) + "\n";
+	const String defines = p_defines + "\n#define DEFERRED_LOCAL_SIZE " + itos(RendererRD::DeferredShadingPreprocessor::RECONSTRUCT_LOCAL_SIZE) + "\n";
 	
 	{
 		Vector<String> modes;

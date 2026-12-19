@@ -8,6 +8,9 @@
 #define DRAW_FLAG_MULTIMESH_HAS_COLOR (1u << 14)
 #define DRAW_FLAG_MULTIMESH_HAS_CUSTOM_DATA (1u << 15)
 
+// Bit of the per-pixel flags G-buffer (see deferred_shading_pass.glsl): the pixel is lit by the lighting pass.
+#define DEFERRED_FLAG_SHADED (1u << 0)
+
 // One per draw group (lone surface, multimesh or implicitly instanced objects) of the opaque list, indexed by the group's first element (surface_submission_idx, the
 // upper 16 bits of visibility .y). Entries of non-first elements are zero.
 struct DrawRecord {

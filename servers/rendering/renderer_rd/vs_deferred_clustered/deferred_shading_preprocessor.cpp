@@ -16,6 +16,7 @@ DeferredShadingPreprocessor::DeferredShadingPreprocessor() {
 	sort_modes.push_back("\n#define MODE_SORT_PIXELS\n"); // SORT_MODE_SORT_PIXELS
 	sort_modes.push_back("\n#define MODE_PREFIX_SUM_GEOM\n"); // SORT_MODE_PREFIX_SUM_GEOM
 	sort_modes.push_back("\n#define MODE_LIGHTING_SORT_PIXELS\n"); // SORT_MODE_LIGHTING_SORT_PIXELS
+	sort_modes.push_back("\n#define MODE_LIGHTING_TILE_PREFIX_SUM\n"); // SORT_MODE_LIGHTING_TILE_PREFIX_SUM
 
 	sort_pass.shader.initialize(sort_modes, "\n#define RECONSTRUCT_LOCAL_SIZE " + itos(RECONSTRUCT_LOCAL_SIZE) + "\n");
 	sort_pass.shader_version = sort_pass.shader.version_create();
@@ -34,7 +35,7 @@ DeferredShadingPreprocessor::~DeferredShadingPreprocessor() {
 	sort_pass.shader.version_free(sort_pass.shader_version);
 }
 
-void DeferredShadingPreprocessor::sort_allocate_buffers(SortBuffers &p_buffers, const Size2i &p_size, uint32_t p_slot_count, uint32_t geom_rec_count, uint32_t p_lighting_slot_count) {
+void DeferredShadingPreprocessor::sort_allocate_buffers(SortBuffers &p_buffers, const Size2i &p_size, uint32_t p_slot_count, uint32_t geom_rec_count, uint32_t p_lighting_slot_count, uint32_t p_cluster_size) {
 	RD *rd = RD::get_singleton();
 
 	const bool slots_out_of_date = p_buffers.slot_capacity < p_slot_count || p_buffers.slot_capacity == 0;
@@ -67,8 +68,11 @@ void DeferredShadingPreprocessor::sort_allocate_buffers(SortBuffers &p_buffers, 
 		rd->set_resource_name(p_buffers.dispatch_args_buffer, "VSDC slot dispatch args");
 	}
 
-	if (p_buffers.lighting_slot_capacity < p_lighting_slot_count || p_buffers.lighting_slot_capacity == 0) {
-		RID *rids[] = { &p_buffers.lighting_slot_counts_buffer, &p_buffers.lighting_slot_offsets_buffer, &p_buffers.lighting_dispatch_args_buffer };
+	const uint32_t tiles_x = Math::division_round_up(uint32_t(p_size.x), p_cluster_size);
+	const uint32_t tile_count = MAX(tiles_x * Math::division_round_up(uint32_t(p_size.y), p_cluster_size), 1u);
+
+	if (p_buffers.lighting_slot_capacity < p_lighting_slot_count || p_buffers.lighting_slot_capacity == 0 || p_buffers.lighting_tile_capacity < tile_count) {
+		RID *rids[] = { &p_buffers.lighting_slot_counts_buffer, &p_buffers.lighting_slot_offsets_buffer, &p_buffers.lighting_dispatch_args_buffer, &p_buffers.lighting_tile_counts_buffer, &p_buffers.lighting_tile_offsets_buffer };
 		for (RID *rid : rids) {
 			if (rid->is_valid()) {
 				rd->free_rid(*rid);
@@ -85,6 +89,14 @@ void DeferredShadingPreprocessor::sort_allocate_buffers(SortBuffers &p_buffers, 
 
 		p_buffers.lighting_dispatch_args_buffer = rd->storage_buffer_create(p_buffers.lighting_slot_capacity * DISPATCH_ARGS_STRIDE, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		rd->set_resource_name(p_buffers.lighting_dispatch_args_buffer, "VSDC lighting slot dispatch args");
+
+		p_buffers.lighting_tile_capacity = tile_count;
+
+		p_buffers.lighting_tile_counts_buffer = rd->storage_buffer_create(p_buffers.lighting_slot_capacity * tile_count * sizeof(uint32_t));
+		rd->set_resource_name(p_buffers.lighting_tile_counts_buffer, "VSDC lighting tile pixel counts");
+
+		p_buffers.lighting_tile_offsets_buffer = rd->storage_buffer_create(p_buffers.lighting_slot_capacity * tile_count * sizeof(uint32_t));
+		rd->set_resource_name(p_buffers.lighting_tile_offsets_buffer, "VSDC lighting tile pixel list offsets");
 	}
 
 	// The pixel list is sized by the screen, independently of the slot count.
@@ -101,10 +113,13 @@ void DeferredShadingPreprocessor::sort_allocate_buffers(SortBuffers &p_buffers, 
 	p_buffers.slot_count = p_slot_count;
 	p_buffers.geom_count = geom_rec_count;
 	p_buffers.lighting_slot_count = p_lighting_slot_count;
+	p_buffers.lighting_tile_count = tile_count;
+	p_buffers.lighting_tiles_x = tiles_x;
+	p_buffers.lighting_tile_shift = Math::get_shift_from_power_of_2(p_cluster_size);
 }
 
 void DeferredShadingPreprocessor::sort_free_buffers(SortBuffers &p_buffers) {
-	RID *rids[] = { &p_buffers.slot_counts_buffer, &p_buffers.slot_offsets_buffer, &p_buffers.dispatch_args_buffer, &p_buffers.pixel_list_buffer, &p_buffers.geom_counts_buffer, &p_buffers.geom_offsets_buffer, &p_buffers.lighting_slot_counts_buffer, &p_buffers.lighting_slot_offsets_buffer, &p_buffers.lighting_dispatch_args_buffer };
+	RID *rids[] = { &p_buffers.slot_counts_buffer, &p_buffers.slot_offsets_buffer, &p_buffers.dispatch_args_buffer, &p_buffers.pixel_list_buffer, &p_buffers.geom_counts_buffer, &p_buffers.geom_offsets_buffer, &p_buffers.lighting_slot_counts_buffer, &p_buffers.lighting_slot_offsets_buffer, &p_buffers.lighting_dispatch_args_buffer, &p_buffers.lighting_tile_counts_buffer, &p_buffers.lighting_tile_offsets_buffer };
 	for (RID *rid : rids) {
 		if (rid->is_valid()) {
 			RD::get_singleton()->free_rid(*rid);
@@ -125,7 +140,7 @@ void DeferredShadingPreprocessor::sort_texturing_pixels(const SortBuffers &p_buf
 	rd->buffer_clear(p_buffers.slot_counts_buffer, 0, p_buffers.slot_count * sizeof(uint32_t));
 	rd->buffer_clear(p_buffers.geom_counts_buffer, 0, p_buffers.geom_count * p_buffers.slot_count * sizeof(uint32_t));
 	// Accumulated by the texturing pass, consumed by sort_lighting_pixels().
-	rd->buffer_clear(p_buffers.lighting_slot_counts_buffer, 0, p_buffers.lighting_slot_count * sizeof(uint32_t));
+	rd->buffer_clear(p_buffers.lighting_tile_counts_buffer, 0, p_buffers.lighting_slot_count * p_buffers.lighting_tile_count * sizeof(uint32_t));
 
 	SortPushConstant push_constant = {};
 	push_constant.screen_size[0] = p_size.x;
@@ -237,7 +252,10 @@ void DeferredShadingPreprocessor::sort_lighting_pixels(const SortBuffers &p_buff
 	SortPushConstant push_constant = {};
 	push_constant.screen_size[0] = p_size.x;
 	push_constant.screen_size[1] = p_size.y;
-	push_constant.slot_count = p_buffers.lighting_slot_count; // The slots of these kernels are the lighting slots here.
+	push_constant.slot_count = p_buffers.lighting_slot_count;
+	push_constant.tile_count = p_buffers.lighting_tile_count;
+	push_constant.tile_shift = p_buffers.lighting_tile_shift;
+	push_constant.tiles_x = p_buffers.lighting_tiles_x;
 
 	RD::Uniform u_slot_counts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_buffers.lighting_slot_counts_buffer);
 	RID sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -247,6 +265,24 @@ void DeferredShadingPreprocessor::sort_lighting_pixels(const SortBuffers &p_buff
 	RD::Uniform u_slot_offsets(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_buffers.lighting_slot_offsets_buffer);
 	RD::Uniform u_pixel_list(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_buffers.pixel_list_buffer);
 	RD::Uniform u_flags(RD::UNIFORM_TYPE_IMAGE, 9, p_flags);
+	RD::Uniform u_tile_counts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, p_buffers.lighting_tile_counts_buffer);
+	RD::Uniform u_tile_offsets(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, p_buffers.lighting_tile_offsets_buffer);
+
+	//per lighting slot: tile offsets within the slot's range, and the slot's pixel count
+	{
+		rd->draw_command_begin_label("Compute Lighting Tile Offsets");
+
+		RID shader = sort_pass.shader.version_get_shader(sort_pass.shader_version, SORT_MODE_LIGHTING_TILE_PREFIX_SUM);
+
+		RD::ComputeListID compute_list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(compute_list, sort_pass.pipelines[SORT_MODE_LIGHTING_TILE_PREFIX_SUM].get_rid());
+		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_slot_counts, u_tile_counts, u_tile_offsets), 0);
+		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SortPushConstant));
+		rd->compute_list_dispatch(compute_list, p_buffers.lighting_slot_count, 1, 1);
+		rd->compute_list_end();
+
+		rd->draw_command_end_label();
+	}
 
 	//count shading thread groups per lighting slot
 	{
@@ -280,9 +316,6 @@ void DeferredShadingPreprocessor::sort_lighting_pixels(const SortBuffers &p_buff
 		rd->draw_command_end_label();
 	}
 
-	// The counts are done with as inputs, the scatter reuses them as cursors and restores them.
-	rd->buffer_clear(p_buffers.lighting_slot_counts_buffer, 0, p_buffers.lighting_slot_count * sizeof(uint32_t));
-
 	//scatter the shaded pixels into their lighting slot's range of the pixel list
 	{
 		rd->draw_command_begin_label("Sort Pixels By Lighting Slot");
@@ -291,7 +324,7 @@ void DeferredShadingPreprocessor::sort_lighting_pixels(const SortBuffers &p_buff
 
 		RD::ComputeListID compute_list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(compute_list, sort_pass.pipelines[SORT_MODE_LIGHTING_SORT_PIXELS].get_rid());
-		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_slot_counts, u_visibility, u_draw_records, u_slot_offsets, u_pixel_list, u_flags), 0);
+		rd->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader, 0, u_visibility, u_draw_records, u_slot_offsets, u_pixel_list, u_flags, u_tile_offsets), 0);
 		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SortPushConstant));
 		rd->compute_list_dispatch_threads(compute_list, p_size.x, p_size.y, 1);
 		rd->compute_list_end();

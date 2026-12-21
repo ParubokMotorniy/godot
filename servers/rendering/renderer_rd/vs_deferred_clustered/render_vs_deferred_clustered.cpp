@@ -551,10 +551,17 @@ void RenderVsDeferredClustered::_deferred_compute_list(RenderBufferDataVsDeferre
 		uint32_t draw_record_count;
 		uint32_t geometry_record_count;
 		uint32_t slot_count;
+		uint32_t lighting_tile_count;
+		uint32_t lighting_tile_shift;
+		uint32_t lighting_tiles_x;
+		uint32_t pad;
 	} push_constant = {};
 	push_constant.draw_record_count = deferred_frame.draw_records.size();
 	push_constant.geometry_record_count = deferred_frame.geometry_records.size();
 	push_constant.slot_count = sort.slot_count;
+	push_constant.lighting_tile_count = sort.lighting_tile_count;
+	push_constant.lighting_tile_shift = sort.lighting_tile_shift;
+	push_constant.lighting_tiles_x = sort.lighting_tiles_x;
 
 	RENDER_TIMESTAMP("Run Deferred Texturing");
 
@@ -1145,7 +1152,7 @@ void RenderVsDeferredClustered::_render_scene(RenderDataRD *p_render_data, const
 		RD::get_singleton()->draw_command_begin_label("Deferred Shading Preprocessing");
 
 		_fill_deferred_records(rb_data.ptr());
-		deferred_shading_preprocessor->sort_allocate_buffers(rb_data->sort, screen_size, deferred_frame.material_slots.size(), deferred_frame.geometry_records.size(), deferred_frame.ordered_lighting_slots.size());
+		deferred_shading_preprocessor->sort_allocate_buffers(rb_data->sort, screen_size, deferred_frame.material_slots.size(), deferred_frame.geometry_records.size(), deferred_frame.ordered_lighting_slots.size(), p_render_data->cluster_size);
 		deferred_shading_preprocessor->sort_texturing_pixels(rb_data->sort, rb_data->get_visibility_buffer(), rb_data->deferred_records.draw_records, deferred_frame.draw_records.size(), screen_size);
 
 		RD::get_singleton()->draw_command_end_label();
@@ -1667,6 +1674,7 @@ RID RenderVsDeferredClustered::_setup_deferred_shading_uniform_set(const RenderB
 	// Each pass picks the bindings its shader declares, hence no binding number is reused between them.
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 35, p_rb_data->sort.lighting_slot_counts_buffer));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 36, p_rb_data->sort.lighting_slot_offsets_buffer));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 37, p_rb_data->sort.lighting_tile_counts_buffer));
 
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(p_shader, RENDER_PASS_UNIFORM_SET, uniforms);
 }

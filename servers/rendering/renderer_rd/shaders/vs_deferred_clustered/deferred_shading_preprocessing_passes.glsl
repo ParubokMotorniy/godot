@@ -16,11 +16,14 @@
 //                        contiguous runs of one geometry record each (no padding between runs at the moment).
 // slot_counts and slot_offsets stay valid afterwards: the texturing pass reads them.
 //
-// The texturing pass also counts the shaded pixels per lighting slot (draw_records[..].lighting_slot). The pixel list
-// is then rebuilt for the lighting pass, binned by lighting slot:
+// The texturing pass also counts the shaded pixels per (lighting slot, light cluster tile). The pixel list is then rebuilt
+// for the lighting pass, binned by lighting slot and, within a slot, by cluster tile (row-major):
+//   MODE_LIGHTING_TILE_PREFIX_SUM: one workgroup per lighting slot, tile_offsets[bin] = exclusive prefix sum of the slot's
+//                        tile_counts, relative to the slot's range; slot_counts[slot] = the slot's total.
+//                        bin = slot * tile_count + tile.
 //   MODE_DISPATCH_ARGS, MODE_PREFIX_SUM: as above, with the lighting slot buffers bound to the same bindings.
-//   MODE_LIGHTING_SORT_PIXELS: one thread per pixel, writes the shaded ones into their slot's range. The counts are
-//                        cleared before and reused as cursors: afterwards they hold the counted values again.
+//   MODE_LIGHTING_SORT_PIXELS: one thread per pixel, writes the shaded ones into
+//                        pixel_list[slot_offsets[slot] + tile_offsets[bin]++].
 // RECONSTRUCT_LOCAL_SIZE comes from DeferredShadingPreprocessor::RECONSTRUCT_LOCAL_SIZE.
 
 //TODO: figure out if I need to account for triangle clipping against NDC frustrum
@@ -32,15 +35,15 @@ layout(push_constant, std430) uniform Params {
 	uint slot_count; // Number of material slots.
 	uint draw_record_count; // Number of entries in draw_records.
 	uint geometry_count; // Number of geometry records, the stride of the per-(slot, geometry) tables.
-	uint pad0;
-	uint pad1;
-	uint pad2;
+	uint tile_count; // Light cluster tiles on screen, the stride of the per-(lighting slot, tile) tables.
+	uint tile_shift; // log2 of the cluster tile size in pixels.
+	uint tiles_x; // Cluster tiles per row.
 }
 params;
 
-#if defined(MODE_COUNT) || defined(MODE_DISPATCH_ARGS) || defined(MODE_PREFIX_SUM) || defined(MODE_LIGHTING_SORT_PIXELS)
+#if defined(MODE_COUNT) || defined(MODE_DISPATCH_ARGS) || defined(MODE_PREFIX_SUM) || defined(MODE_LIGHTING_TILE_PREFIX_SUM)
 layout(set = 0, binding = 0, std430) restrict
-#if !defined(MODE_COUNT) && !defined(MODE_LIGHTING_SORT_PIXELS)
+#if !defined(MODE_COUNT) && !defined(MODE_LIGHTING_TILE_PREFIX_SUM)
 		readonly
 #endif
 		buffer SlotCounts {
@@ -213,6 +216,66 @@ void main() {
 
 #endif
 
+#ifdef MODE_LIGHTING_TILE_PREFIX_SUM
+layout(set = 0, binding = 10, std430) restrict readonly buffer TileCounts {
+	uint data[];
+}
+tile_counts;
+#endif
+
+#if defined(MODE_LIGHTING_TILE_PREFIX_SUM) || defined(MODE_LIGHTING_SORT_PIXELS)
+layout(set = 0, binding = 11, std430) restrict
+#ifdef MODE_LIGHTING_TILE_PREFIX_SUM
+		writeonly
+#endif
+		buffer TileOffsets {
+	uint data[];
+}
+tile_offsets;
+#endif
+
+#ifdef MODE_LIGHTING_TILE_PREFIX_SUM
+
+// Dispatched as one workgroup per lighting slot: the scan of MODE_PREFIX_SUM, over the slot's tiles.
+#define TILE_SCAN_SIZE 256u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared uint scan[TILE_SCAN_SIZE];
+
+void main() {
+	uint tid = gl_LocalInvocationID.x;
+	uint slot = gl_WorkGroupID.x;
+	uint row = slot * params.tile_count;
+	uint carry = 0u;
+
+	for (uint base = 0u; base < params.tile_count; base += TILE_SCAN_SIZE) {
+		uint tile = base + tid;
+		uint count = tile < params.tile_count ? tile_counts.data[row + tile] : 0u;
+		scan[tid] = count;
+		barrier();
+
+		for (uint stride = 1u; stride < TILE_SCAN_SIZE; stride <<= 1u) {
+			uint add = tid >= stride ? scan[tid - stride] : 0u;
+			barrier();
+			scan[tid] += add;
+			barrier();
+		}
+
+		if (tile < params.tile_count) {
+			tile_offsets.data[row + tile] = carry + scan[tid] - count;
+		}
+		carry += scan[TILE_SCAN_SIZE - 1u];
+		barrier();
+	}
+
+	if (tid == 0u) {
+		slot_counts.data[slot] = carry;
+	}
+}
+
+#endif
+
 #if defined(MODE_SORT_PIXELS) || defined(MODE_LIGHTING_SORT_PIXELS)
 
 layout(set = 0, binding = 6, std430) restrict writeonly buffer PixelList {
@@ -263,7 +326,10 @@ void main() {
 	// A shaded pixel has a valid visibility buffer entry, the texturing pass has resolved it.
 	uint group = texelFetch(visibility_buffer, ivec2(pixel), 0).y >> 16u;
 	uint lighting_slot = draw_records.data[group].lighting_slot;
-	pixel_list.data[slot_offsets.data[lighting_slot] + atomicAdd(slot_counts.data[lighting_slot], 1u)] = pixel;
+	// Same tile as the lighting shader's cluster lookup.
+	uvec2 tile = pixel >> params.tile_shift;
+	uint bin = lighting_slot * params.tile_count + tile.y * params.tiles_x + tile.x;
+	pixel_list.data[slot_offsets.data[lighting_slot] + atomicAdd(tile_offsets.data[bin], 1u)] = pixel;
 }
 
 #endif

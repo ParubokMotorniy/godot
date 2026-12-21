@@ -109,6 +109,10 @@ layout(push_constant, std430) uniform Params {
 	uint draw_record_count;
 	uint geometry_record_count;
 	uint slot_count;
+	uint lighting_tile_count; // Light cluster tiles on screen, the stride of lighting_tile_counts.
+	uint lighting_tile_shift; // log2 of the cluster tile size in pixels.
+	uint lighting_tiles_x; // Cluster tiles per row.
+	uint pad0;
 }
 params;
 
@@ -158,11 +162,11 @@ layout(rgba8, set = 1, binding = 30) uniform restrict writeonly image2D normal_o
 layout(rgba8, set = 1, binding = 31) uniform restrict writeonly image2D orm_output;
 layout(rgba32ui, set = 1, binding = 32) uniform restrict writeonly uimage2D extended_output;
 layout(r32ui, set = 1, binding = 33) uniform restrict writeonly uimage2D flags_output;
-// Shaded pixels per lighting slot, the input of the lighting pixel sort.
-layout(set = 1, binding = 35, std430) restrict buffer LightingSlotCounts {
+// Shaded pixels per (lighting slot, light cluster tile), the input of the lighting pixel sort.
+layout(set = 1, binding = 37, std430) restrict buffer LightingTileCounts {
 	uint data[];
 }
-lighting_slot_counts;
+lighting_tile_counts;
 #else
 layout(rgba16f, set = 1, binding = 29) uniform restrict readonly image2D albedo_gbuffer;
 layout(rgba8, set = 1, binding = 30) uniform restrict readonly image2D normal_gbuffer;
@@ -1198,7 +1202,8 @@ void main() {
 
 		#ifndef MODE_UNSHADED
 			// Must match the predicate of the lighting pixel sort (DEFERRED_FLAG_SHADED).
-			atomicAdd(lighting_slot_counts.data[draw.lighting_slot], 1u);
+			uvec2 tile = pixel >> params.lighting_tile_shift;
+			atomicAdd(lighting_tile_counts.data[draw.lighting_slot * params.lighting_tile_count + tile.y * params.lighting_tiles_x + tile.x], 1u);
 		#endif
 		}
 	}
